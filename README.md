@@ -116,17 +116,39 @@ qc vm fw 101 options --policy-in drop --policy-out accept
 qc vm fw 101 options --ndp on                 # also: --dhcp on|off, --radv on|off
 ```
 
-**IP sets** group addresses under a name, so one rule can cover all of them:
+**IP sets** group addresses under a name, so one rule can cover all of them. A
+**workspace IP set** is shared by every server you have - change the list once and
+every server using it is updated. Use it in a rule as `+ws-<name>`:
 
 ```sh
-qc vm fw 101 sets create office --comment "Trusted office addresses"
-qc vm fw 101 sets add office 203.0.113.10
-qc vm fw 101 sets add office 198.51.100.0/24
-qc vm fw 101 add --port 22 --from +office --comment "SSH - offices"
-qc vm fw 101 sets show office
-qc vm fw 101 sets remove office 203.0.113.10
-qc vm fw 101 sets rm office --yes
+qc ipset create office --comment "Trusted office addresses"
+qc ipset add office 203.0.113.10
+qc ipset add office 198.51.100.0/24 --comment "Branch"
+qc ipset import office --file addresses.txt   # many at once: one address or CIDR per line, optional ",label"
+qc vm fw 101,102 add --port 22 --from +ws-office --comment "SSH - offices"
+qc ipset list
+qc ipset show office                          # its addresses + which servers use it
+qc ipset remove office 203.0.113.10
+qc ipset rm office --yes                      # refused while a rule still uses it
 ```
+
+A set can also live on one server only (`qc vm fw 101 sets create|add|show|remove|rm …`,
+used in a rule as `+name`) - handy for a one-off, but a workspace set is the one to
+pick when several servers share the same list.
+
+**Export and import** - save a server's whole firewall to a file, or load one:
+
+```sh
+qc vm fw 101 export --out web-firewall.json   # default policies, options and rules (same file as the panel's Export button)
+qc vm fw 102 import --file web-firewall.json --yes              # make 102's firewall match
+qc vm fw 102 import --file web-firewall.json --rules-only --yes # rules only - leave 102's default policies alone
+```
+
+Import **replaces** every rule on the server with the ones in the file - it does not
+add to them. Export a backup of the server first. To add rules and keep the rest,
+use `add`. A file whose rules name a one-server IP set (`+name`) only imports onto
+a server that has that set - use workspace sets (`+ws-name`) for a file you want to
+reuse across servers.
 
 **Logging** - set a level on a rule to record the traffic it matches, or on the
 server to record traffic handled by the default policy, then read it back:

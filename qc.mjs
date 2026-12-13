@@ -18,7 +18,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
-const VERSION = '1.12.0';   // 1.12.0: a VM's own firewall (qc vm fw <vm-id> …: rules, options, log, IP sets); 1.11.0: App Hosting (qc app …) + Magento staging/push (qc shop …); 1.10.0: SSL certificates (qc ssl …); 1.9.0: qc ips (every address across every product); 1.8.2: qc rdns list shows the colo/BYO blocks you own; 1.8.1: qc tiers + vm create --tier/--storage + qc rdns + qc vm console; 1.8.0: websites + the AI builder (qc web …); 1.7.0: SMTP relay; 1.6.0: managed databases; 1.5.0: storage boxes; 1.4.0: load balancers; 1.3.x: Cloud Firewall + qc update; 1.2.0: dedicated + DNS
+const VERSION = '1.13.0';   // 1.13.0: qc vm fw export / import + workspace IP sets (qc ipset …); 1.12.0: a VM's own firewall (qc vm fw <vm-id> …: rules, options, log, IP sets); 1.11.0: App Hosting (qc app …) + Magento staging/push (qc shop …); 1.10.0: SSL certificates (qc ssl …); 1.9.0: qc ips (every address across every product); 1.8.2: qc rdns list shows the colo/BYO blocks you own; 1.8.1: qc tiers + vm create --tier/--storage + qc rdns + qc vm console; 1.8.0: websites + the AI builder (qc web …); 1.7.0: SMTP relay; 1.6.0: managed databases; 1.5.0: storage boxes; 1.4.0: load balancers; 1.3.x: Cloud Firewall + qc update; 1.2.0: dedicated + DNS
 const DEFAULT_URL = 'https://cloud.quickhost.uk';   // (the panel pre-fills this on download)
 const CFG_DIR = path.join(os.homedir(), '.config', 'quickcloud');
 const CFG_FILE = path.join(CFG_DIR, 'config.json');
@@ -461,6 +461,32 @@ async function cmdVmFw(pos, flags) {
     const r = await api('GET', `${base}/log${limit ? `?limit=${limit}` : ''}`);
     return emit(r, () => say((r.log || []).map((l) => l.t).join('\n') || 'no log lines. Traffic is only recorded once a log level is set (options --log-in, or --log on a rule).'));
   }
+  // Export = the same file the panel's Export button downloads (options + rules, no positions,
+  // never the locked rule). Import REPLACES every rule on the server with the file's.
+  if (act === 'export') {
+    const r = await api('GET', base);
+    const rules = (r.rules || []).filter((x) => !x.managed).map((x) => { const o = {}; for (const k of ['type', 'action', 'enable', 'macro', 'proto', 'source', 'dest', 'sport', 'dport', 'log', 'comment']) if (x[k] != null && x[k] !== '') o[k] = x[k]; return o; });
+    const text = JSON.stringify({ options: r.options || {}, rules }, null, 2) + '\n';
+    const out = flagVal(flags, 'out');
+    if (!out) return process.stdout.write(text);
+    fs.writeFileSync(out, text);
+    return say(`${rules.length} rule${rules.length === 1 ? '' : 's'} + options saved to ${out}.`);
+  }
+  if (act === 'import') {
+    const u = 'qc vm fw <vm-id> import --file <export.json> [--rules-only] --yes';
+    const file = flagVal(flags, 'file') || need(pos[2], u);
+    let doc; try { doc = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { fail(`could not read ${file} as JSON (${e?.message || e})`); }
+    if (!doc || !Array.isArray(doc.rules)) fail(`${file} has no "rules" list - use a file made by  qc vm fw <vm-id> export  (or the panel's Export button)`);
+    const body = { rules: doc.rules };
+    if (!flagOn(flags, 'rules-only') && doc.options && typeof doc.options === 'object') body.options = doc.options;
+    if (!flags.yes) {
+      const cur = await api('GET', base);
+      const n = (cur.rules || []).filter((x) => !x.managed).length;
+      fail(`this REPLACES the ${n} rule${n === 1 ? '' : 's'} on VM ${id} with the ${body.rules.length} in ${file}${body.options ? ' and sets the default policies / options from it (--rules-only to leave those alone)' : ''}.\n  Keep a copy first:  qc vm fw ${id} export --out backup-${id}.json\n  Then re-run with --yes`);
+    }
+    const r = await api('POST', `${base}/import`, body);
+    return emit(r, () => { say(`imported - ${(r.rules || []).length} rules on VM ${id} now.`); vmFwOptionLines(r.options); say(''); vmFwRuleTable(r.rules); });
+  }
   if (act === 'sets' || act === 'ipsets' || act === 'set-list') {
     const s = (pos[2] || 'list').toLowerCase();
     const setName = (v, u) => { const n = String(need(v, u)); if (!VMFW_SET_RE.test(n)) fail('an IP set name starts with a letter and uses only letters, numbers, - or _'); return n; };
@@ -472,7 +498,40 @@ async function cmdVmFw(pos, flags) {
     if (s === 'rm' || s === 'delete') { const n = setName(pos[3], 'qc vm fw <vm-id> sets rm <name> --yes'); if (!flags.yes) fail(`re-run with --yes to delete the IP set ${n}`); const r = await api('DELETE', `${base}/ipsets/${n}`); return emit(r, () => say(`IP set ${n} deleted.`)); }
     fail(`unknown: vm fw sets ${s} — try list, create, show, add, remove, rm`);
   }
-  fail(`unknown: vm fw ${act} — try show, add, edit, rm, enable, disable, move, options, log, sets`);
+  fail(`unknown: vm fw ${act} — try show, add, edit, rm, enable, disable, move, options, log, sets, export, import`);
+}
+
+// --- Workspace IP sets ------------------------------------------------------------
+// qc ipset …  = address lists shared by EVERY cloud server in the workspace. A server's
+// rule names one as +ws-<name>; changing the list updates every server that uses it.
+// (qc vm fw <id> sets … are the older per-server lists.)
+async function cmdIpset(pos, flags) {
+  const sub = (pos.shift() || 'list').toLowerCase();
+  const base = '/api/v1/firewall/ipsets';
+  const setName = (v, u) => { const n = String(need(v, u)); if (!/^[A-Za-z][A-Za-z0-9_-]{1,59}$/.test(n)) fail('an IP set name starts with a letter and uses only letters, numbers, - or _ (up to 60)'); return n; };
+  const synced = (r) => { const s = r.sync || {}; const bad = (s.failed || []).length; return `${s.synced || 0} server${s.synced === 1 ? '' : 's'} updated${bad ? `, ${bad} FAILED - run the command again` : ''}`; };
+  if (sub === 'list' || sub === 'ls') {
+    const r = await api('GET', base); const sets = r.ipsets || [];
+    return emit(r, () => (sets.length ? table(['NAME', 'ENTRIES', 'USE IN A RULE AS', 'COMMENT'], sets.map((x) => [x.name, x.entries ?? '', `+ws-${String(x.name).toLowerCase()}`, x.comment || ''])) : say('no workspace IP sets.  Create one:  qc ipset create office')));
+  }
+  if (sub === 'create' || sub === 'new') { const n = setName(pos[0], 'qc ipset create <name> [--comment "…"]'); const r = await api('POST', base, { name: n, comment: flagVal(flags, 'comment') }); return emit(r, () => say(`IP set ${n} created - add addresses:  qc ipset add ${n} <ip|cidr>   then use it in a rule:  --from +ws-${n.toLowerCase()}`)); }
+  if (sub === 'show' || sub === 'get') {
+    const n = setName(pos[0], 'qc ipset show <name>'); const r = await api('GET', `${base}/${n}`);
+    return emit(r, () => { ((r.entries || []).length ? table(['ADDRESS', 'COMMENT'], r.entries.map((x) => [x.cidr, x.comment || ''])) : say('empty.')); say(`\nused by: ${(r.servers || []).map((x) => `${x.name} (#${x.id})`).join(', ') || 'no server yet'}`); });
+  }
+  if (sub === 'add') { const u = 'qc ipset add <name> <ip|cidr> [--comment "…"]'; const n = setName(pos[0], u); const cidr = need(pos[1], u); const r = await api('POST', `${base}/${n}/entries`, { cidr, comment: flagVal(flags, 'comment') }); return emit(r, () => say(`${cidr} added to ${n} (${(r.entries || []).length} entries) - ${synced(r)}.`)); }
+  if (sub === 'import') {
+    const u = 'qc ipset import <name> --file <path>   (one address or CIDR per line, optional ",label"; or pipe it on stdin)';
+    const n = setName(pos[0], u); const file = flagVal(flags, 'file');
+    if (!file && process.stdin.isTTY) fail(`usage: ${u}`);
+    let text; try { text = fs.readFileSync(file || 0, 'utf8'); } catch (e) { fail(file ? `could not read ${file} (${e?.message || e})` : `usage: ${u}`); }
+    if (!text.trim()) fail(`usage: ${u}`);
+    const r = await api('POST', `${base}/${n}/entries/import`, { text });
+    return emit(r, () => say(`${r.added ?? 0} added to ${n} (${(r.entries || []).length} entries) - ${synced(r)}.`));
+  }
+  if (sub === 'remove' || sub === 'del') { const u = 'qc ipset remove <name> <ip|cidr>'; const n = setName(pos[0], u); const cidr = need(pos[1], u); const r = await api('POST', `${base}/${n}/entries/delete`, { cidr }); return emit(r, () => say(`${cidr} removed from ${n} - ${synced(r)}.`)); }
+  if (sub === 'rm' || sub === 'delete') { const n = setName(pos[0], 'qc ipset rm <name> --yes'); if (!flags.yes) fail(`re-run with --yes to delete the IP set ${n} (refused while a rule still uses it)`); const r = await api('DELETE', `${base}/${n}`); return emit(r, () => say(`IP set ${n} deleted.`)); }
+  fail(`unknown: ipset ${sub} — try list, create, show, add, import, remove, rm`);
 }
 
 async function pollJob(id) {
@@ -1812,7 +1871,7 @@ function need(v, usage) { if (v == null || v === '') fail(`usage: ${usage}`); re
 // --- shell tab completion ---------------------------------------------------
 // `qc completion bash|zsh` prints a snippet that delegates back to
 // `qc __complete <cword> <words…>`, so completion always tracks the command tree.
-const COMPLETE_TOP = ['config', 'whoami', 'templates', 'tiers', 'ips', 'rdns', 'vm', 'net', 'snap', 'backup', 'preset', 'dedi', 'fw', 'lb', 'box', 'ssl', 'app', 'shop', 'db', 'relay', 'web', 'dns', 'job', 'reseller', 'update', 'completion', 'help', 'version'];
+const COMPLETE_TOP = ['config', 'whoami', 'templates', 'tiers', 'ips', 'rdns', 'vm', 'net', 'ipset', 'snap', 'backup', 'preset', 'dedi', 'fw', 'lb', 'box', 'ssl', 'app', 'shop', 'db', 'relay', 'web', 'dns', 'job', 'reseller', 'update', 'completion', 'help', 'version'];
 const COMPLETE_SUB = {
   vm: ['list', 'show', 'create', 'start', 'stop', 'shutdown', 'reboot', 'rename', 'resize', 'delete', 'wait', 'ssh', 'console', 'fw'],
   net: ['list', 'create', 'free-ips', 'attach', 'detach', 'rm'],
@@ -1844,9 +1903,11 @@ function cmdComplete(raw) {
   if (cword <= 1) c = COMPLETE_TOP;
   else if (cword === 2 && COMPLETE_SUB[cmd]) c = COMPLETE_SUB[cmd];
   else if (cmd === 'config' && sub === 'set' && cword === 3) c = ['url', 'token'];
-  else if (cmd === 'vm' && sub === 'fw' && cword === 4) c = ['show', 'add', 'edit', 'rm', 'enable', 'disable', 'move', 'options', 'log', 'sets'];
+  else if (cmd === 'vm' && sub === 'fw' && cword === 4) c = ['show', 'add', 'edit', 'rm', 'enable', 'disable', 'move', 'options', 'log', 'sets', 'export', 'import'];
   else if (cmd === 'vm' && sub === 'fw' && words[4] === 'sets' && cword === 5) c = ['list', 'create', 'show', 'add', 'remove', 'rm'];
-  else if (cmd === 'vm' && sub === 'fw' && cur.startsWith('-')) c = ['--port', '--proto', '--from', '--to', '--sport', '--outbound', '--block', '--reject', '--log', '--comment', '--disabled', '--any', '--policy-in', '--policy-out', '--log-in', '--log-out', '--dhcp', '--ndp', '--radv', '--limit', '--yes'];
+  else if (cmd === 'vm' && sub === 'fw' && cur.startsWith('-')) c = ['--port', '--proto', '--from', '--to', '--sport', '--outbound', '--block', '--reject', '--log', '--comment', '--disabled', '--any', '--policy-in', '--policy-out', '--log-in', '--log-out', '--dhcp', '--ndp', '--radv', '--limit', '--out', '--file', '--rules-only', '--yes'];
+  else if (cmd === 'ipset' && cword === 2) c = ['list', 'create', 'show', 'add', 'import', 'remove', 'rm'];
+  else if (cmd === 'ipset' && cur.startsWith('-')) c = ['--comment', '--file', '--yes'];
   else if (cmd === 'reseller' && sub === 'customers' && cword === 3) c = ['list', 'create', 'show', 'suspend', 'resume', 'delete', 'sso'];
   else if (cmd === 'completion' && cword === 2) c = ['bash', 'zsh'];
   else if (cmd === 'vm' && sub === 'create' && cur.startsWith('-')) c = ['--name', '--vcpu', '--ram', '--disk', '--os', '--ssh-key', '--user', '--password', '--user-data', '--user-data-file', '--preset', '--priv-net', '--priv-ip', '--tier', '--storage', '--no-ip', '--wait'];
@@ -1929,8 +1990,19 @@ Usage: qc <command> [args] [--json]
             [--dhcp on|off] [--ndp on|off] [--radv on|off]          no flags = show them
   vm fw <vm-id> log [--limit n]     recent firewall log lines
   vm fw <vm-id> sets [list | create <name> | show <name> | add <name> <ip|cidr> | remove <name> <ip|cidr> | rm <name> --yes]
-                                    IP sets - use one in a rule as  --from +name
+                                    IP sets on this one server - use one in a rule as  --from +name
+  vm fw <vm-id> export [--out <file>]       save the options + rules as JSON (the panel's Export file)
+  vm fw <vm-id> import --file <file> [--rules-only] --yes
+                                    REPLACES every rule on the server with the file's (and the options, unless --rules-only)
                                     (the Cloud Firewall appliance is a different product:  qc fw …)
+
+  ipset list                        workspace IP sets: address lists shared by every server
+  ipset create <name> [--comment "…"]
+  ipset show <name>                 its addresses + the servers using it
+  ipset add <name> <ip|cidr> [--comment "…"] | remove <name> <ip|cidr>
+  ipset import <name> --file <path> add many at once (one per line, optional ",label")
+  ipset rm <name> --yes             delete (refused while a rule still uses it)
+                                    use one in any server's rule as  --from +ws-<name>
 
   net list                          list your private networks
   net create <label> --cidr <CIDR> [--gateway <ip>]
@@ -2109,6 +2181,7 @@ const cmd = (pos.shift() || 'help').toLowerCase();
     case 'rdns': case 'ptr': return cmdRdns(pos, flags);
     case 'vm': return cmdVm(pos, flags);
     case 'net': return cmdNet(pos, flags);
+    case 'ipset': case 'ipsets': return cmdIpset(pos, flags);
     case 'snap': case 'snapshot': return cmdSnap(pos, flags);
     case 'backup': return cmdBackup(pos, flags);
     case 'preset': case 'presets': return cmdPreset(pos, flags);
