@@ -18,7 +18,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
-const VERSION = '1.13.1';   // 1.13.1: qc vm fw log shows the NEWEST lines; 1.13.0: qc vm fw export / import + workspace IP sets (qc ipset …); 1.12.0: a VM's own firewall (qc vm fw <vm-id> …: rules, options, log, IP sets); 1.11.0: App Hosting (qc app …) + Magento staging/push (qc shop …); 1.10.0: SSL certificates (qc ssl …); 1.9.0: qc ips (every address across every product); 1.8.2: qc rdns list shows the colo/BYO blocks you own; 1.8.1: qc tiers + vm create --tier/--storage + qc rdns + qc vm console; 1.8.0: websites + the AI builder (qc web …); 1.7.0: SMTP relay; 1.6.0: managed databases; 1.5.0: storage boxes; 1.4.0: load balancers; 1.3.x: Cloud Firewall + qc update; 1.2.0: dedicated + DNS
+const VERSION = '1.13.2';   // 1.13.2: qc vm fw … add/edit --macro <name> (DNS, HTTPS, SMTP, Ping… - the panel's Macro box); 1.13.1: qc vm fw log shows the NEWEST lines; 1.13.0: qc vm fw export / import + workspace IP sets (qc ipset …); 1.12.0: a VM's own firewall (qc vm fw <vm-id> …: rules, options, log, IP sets); 1.11.0: App Hosting (qc app …) + Magento staging/push (qc shop …); 1.10.0: SSL certificates (qc ssl …); 1.9.0: qc ips (every address across every product); 1.8.2: qc rdns list shows the colo/BYO blocks you own; 1.8.1: qc tiers + vm create --tier/--storage + qc rdns + qc vm console; 1.8.0: websites + the AI builder (qc web …); 1.7.0: SMTP relay; 1.6.0: managed databases; 1.5.0: storage boxes; 1.4.0: load balancers; 1.3.x: Cloud Firewall + qc update; 1.2.0: dedicated + DNS
 const DEFAULT_URL = 'https://cloud.quickhost.uk';   // (the panel pre-fills this on download)
 const CFG_DIR = path.join(os.homedir(), '.config', 'quickcloud');
 const CFG_FILE = path.join(CFG_DIR, 'config.json');
@@ -335,7 +335,7 @@ async function cmdVm(pos, flags) {
 const VMFW_LOG = ['nolog', 'emerg', 'alert', 'crit', 'err', 'warning', 'notice', 'info', 'debug'];
 const VMFW_ACTIONS = ['ACCEPT', 'DROP', 'REJECT'];
 const VMFW_SET_RE = /^[A-Za-z][A-Za-z0-9_-]{1,63}$/;
-const VMFW_RULE_FLAGS = '[--port <p>] [--proto tcp|udp|icmp] [--from <ip|cidr|+set>] [--to <ip|cidr|+set>] [--sport <p>] [--outbound] [--block|--reject] [--log <level>] [--comment "…"] [--disabled]';
+const VMFW_RULE_FLAGS = '[--macro <name>] [--port <p>] [--proto tcp|udp|icmp] [--from <ip|cidr|+set>] [--to <ip|cidr|+set>] [--sport <p>] [--outbound] [--block|--reject] [--log <level>] [--comment "…"] [--disabled]';
 // A flag that must carry a value ("--from" with nothing after it parses as true).
 function flagVal(flags, k) { const v = flags[k]; if (v === true) fail(`--${k} needs a value`); return v == null ? undefined : String(v); }
 // A switch that takes no value ("--block 203.0.113.5" would swallow the address).
@@ -352,14 +352,18 @@ function vmFwRule(flags, base = null) {
   if (type !== 'in' && type !== 'out') fail('--direction must be in or out');
   const dport = pick(['port', 'dport'], b.dport), sport = pick(['sport'], b.sport);
   let proto = pick(['proto'], b.proto).toLowerCase();
-  if (!proto && (dport || sport) && !b.macro) proto = 'tcp';       // a port needs a protocol - tcp unless told otherwise
+  // A macro (DNS, HTTPS, SMTP, Ping…) brings its own protocol and port: the firewall refuses one beside --proto / --port.
+  const macro = pick(['macro'], b.macro);
+  if (macro && !/^[A-Za-z][A-Za-z0-9_-]{0,39}$/.test(macro)) fail('--macro must be a macro name such as DNS, HTTPS, SMTP or Ping');
+  if (macro && (proto || dport || sport)) fail(`the ${macro} macro already sets the protocol and port - leave out --proto / --port / --sport${base ? ' (or clear the macro with --macro any)' : ''}`);
+  if (!proto && (dport || sport)) proto = 'tcp';                   // a port needs a protocol - tcp unless told otherwise
   const source = pick(['from', 'source'], b.source), dest = pick(['to', 'dest'], b.dest);
   const log = pick(['log'], b.log).toLowerCase();
   if (log && !VMFW_LOG.includes(log)) fail(`--log must be one of: ${VMFW_LOG.join(', ')}`);
   const cFlag = flagVal(flags, 'comment') ?? flagVal(flags, 'label');
   const comment = cFlag !== undefined ? cFlag : (b.comment == null ? '' : String(b.comment));
   const rule = { type, action, enable: flagOn(flags, 'disabled') ? false : flagOn(flags, 'enabled') ? true : (base ? Number(b.enable) !== 0 : true) };
-  if (b.macro) rule.macro = b.macro;
+  if (macro) rule.macro = macro;
   if (b.iface) rule.iface = b.iface;
   if (proto) rule.proto = proto;
   if (dport) rule.dport = dport;
@@ -399,8 +403,8 @@ async function cmdVmFw(pos, flags) {
   }
   if (act === 'add') {
     const rule = vmFwRule(flags);
-    if (!rule.proto && !rule.dport && !rule.sport && !rule.source && !rule.dest && !flagOn(flags, 'any')) {
-      fail(`that rule would ${rule.action === 'ACCEPT' ? 'allow' : 'block'} ALL ${rule.type === 'in' ? 'inbound' : 'outbound'} traffic - name a --port, --proto, --from or --to, or add --any if you mean it.\n  usage: qc vm fw <vm-id>[,<vm-id>…] add ${VMFW_RULE_FLAGS}`);
+    if (!rule.macro && !rule.proto && !rule.dport && !rule.sport && !rule.source && !rule.dest && !flagOn(flags, 'any')) {
+      fail(`that rule would ${rule.action === 'ACCEPT' ? 'allow' : 'block'} ALL ${rule.type === 'in' ? 'inbound' : 'outbound'} traffic - name a --port, --proto, --macro, --from or --to, or add --any if you mean it.\n  usage: qc vm fw <vm-id>[,<vm-id>…] add ${VMFW_RULE_FLAGS}`);
     }
     const out = {};
     for (const vm of ids) {                             // one request per server - not all-or-nothing
@@ -1906,7 +1910,7 @@ function cmdComplete(raw) {
   else if (cmd === 'config' && sub === 'set' && cword === 3) c = ['url', 'token'];
   else if (cmd === 'vm' && sub === 'fw' && cword === 4) c = ['show', 'add', 'edit', 'rm', 'enable', 'disable', 'move', 'options', 'log', 'sets', 'export', 'import'];
   else if (cmd === 'vm' && sub === 'fw' && words[4] === 'sets' && cword === 5) c = ['list', 'create', 'show', 'add', 'remove', 'rm'];
-  else if (cmd === 'vm' && sub === 'fw' && cur.startsWith('-')) c = ['--port', '--proto', '--from', '--to', '--sport', '--outbound', '--block', '--reject', '--log', '--comment', '--disabled', '--any', '--policy-in', '--policy-out', '--log-in', '--log-out', '--dhcp', '--ndp', '--radv', '--limit', '--out', '--file', '--rules-only', '--oldest', '--yes'];
+  else if (cmd === 'vm' && sub === 'fw' && cur.startsWith('-')) c = ['--port', '--proto', '--macro', '--from', '--to', '--sport', '--outbound', '--block', '--reject', '--log', '--comment', '--disabled', '--any', '--policy-in', '--policy-out', '--log-in', '--log-out', '--dhcp', '--ndp', '--radv', '--limit', '--out', '--file', '--rules-only', '--oldest', '--yes'];
   else if (cmd === 'ipset' && cword === 2) c = ['list', 'create', 'show', 'add', 'import', 'remove', 'rm'];
   else if (cmd === 'ipset' && cur.startsWith('-')) c = ['--comment', '--file', '--yes'];
   else if (cmd === 'reseller' && sub === 'customers' && cword === 3) c = ['list', 'create', 'show', 'suspend', 'resume', 'delete', 'sso'];

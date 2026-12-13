@@ -104,6 +104,7 @@ qc vm fw 101 add --port 22 --from 203.0.113.10/32 --comment "SSH - office"
 qc vm fw 101 add --proto udp --port 29810 --comment "Device discovery"
 qc vm fw 101 add --block --from 198.51.100.50 # drop everything from one address (--reject to refuse instead)
 qc vm fw 101 add --outbound --proto udp --port 53 --to 1.1.1.1
+qc vm fw 101 add --macro HTTPS                # a macro (DNS, HTTPS, SMTP, Ping…) sets protocol and port for you - no --proto / --port with it
 qc vm fw 101,102,103 add --port 443 --comment "HTTPS"   # the same rule on several servers
 
 qc vm fw 101 edit 2 --from 203.0.113.0/24     # change rule 2; "any" clears a field (--from any)
