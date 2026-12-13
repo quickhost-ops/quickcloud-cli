@@ -93,6 +93,58 @@ qc net detach 101 1                          # remove interface index 1 (see `qc
 qc net rm db-net --yes
 ```
 
+**Server firewall** (the firewall on each cloud server - the same rules you see on
+the server's Firewall tab in the panel. Rules are checked top to bottom and the
+first match wins; anything no rule matches gets the default policy):
+
+```sh
+qc vm fw 101                                  # default policies + the rules, in order
+qc vm fw 101 add --port 443 --comment "HTTPS" # allow inbound tcp/443 (tcp is assumed when you name a port)
+qc vm fw 101 add --port 22 --from 203.0.113.10/32 --comment "SSH - office"
+qc vm fw 101 add --proto udp --port 29810 --comment "Device discovery"
+qc vm fw 101 add --block --from 198.51.100.50 # drop everything from one address (--reject to refuse instead)
+qc vm fw 101 add --outbound --proto udp --port 53 --to 1.1.1.1
+qc vm fw 101,102,103 add --port 443 --comment "HTTPS"   # the same rule on several servers
+
+qc vm fw 101 edit 2 --from 203.0.113.0/24     # change rule 2; "any" clears a field (--from any)
+qc vm fw 101 disable 2                        # or: enable
+qc vm fw 101 move 3 1                         # order matters - first match wins
+qc vm fw 101 rm 2                             # positions shift after a removal - list again first
+
+qc vm fw 101 options                          # show the default policies and options
+qc vm fw 101 options --policy-in drop --policy-out accept
+qc vm fw 101 options --ndp on                 # also: --dhcp on|off, --radv on|off
+```
+
+**IP sets** group addresses under a name, so one rule can cover all of them:
+
+```sh
+qc vm fw 101 sets create office --comment "Trusted office addresses"
+qc vm fw 101 sets add office 203.0.113.10
+qc vm fw 101 sets add office 198.51.100.0/24
+qc vm fw 101 add --port 22 --from +office --comment "SSH - offices"
+qc vm fw 101 sets show office
+qc vm fw 101 sets remove office 203.0.113.10
+qc vm fw 101 sets rm office --yes
+```
+
+**Logging** - set a level on a rule to record the traffic it matches, or on the
+server to record traffic handled by the default policy, then read it back:
+
+```sh
+qc vm fw 101 edit 2 --log info                # levels: nolog, emerg, alert, crit, err, warning, notice, info, debug
+qc vm fw 101 options --log-in info            # inbound traffic that hits the default policy (--log-out for outbound)
+qc vm fw 101 log --limit 50
+```
+
+Good to know: the firewall is always on and cannot be switched off. Before you set
+the inbound policy to `drop`, add the rule for your own SSH / RDP access first - the
+console in the panel still works if you lock yourself out. `add` with several
+server ids sends one request per server, so if one fails the earlier ones stay.
+Running the same `add` twice makes a duplicate rule. An API key needs `net.write`
+to change rules and `vm.read` to list them. This is separate from the **Cloud
+Firewall** product below (`qc fw …`), which is an appliance in front of your servers.
+
 **Snapshots** (point-in-time, retention-bounded) **and backups** (durable, off-storage):
 
 ```sh

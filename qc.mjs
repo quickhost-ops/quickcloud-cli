@@ -18,7 +18,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
-const VERSION = '1.11.0';   // 1.11.0: App Hosting (qc app …) + Magento staging/push (qc shop …); 1.10.0: SSL certificates (qc ssl …); 1.9.0: qc ips (every address across every product); 1.8.2: qc rdns list shows the colo/BYO blocks you own; 1.8.1: qc tiers + vm create --tier/--storage + qc rdns + qc vm console; 1.8.0: websites + the AI builder (qc web …); 1.7.0: SMTP relay; 1.6.0: managed databases; 1.5.0: storage boxes; 1.4.0: load balancers; 1.3.x: Cloud Firewall + qc update; 1.2.0: dedicated + DNS
+const VERSION = '1.12.0';   // 1.12.0: a VM's own firewall (qc vm fw <vm-id> …: rules, options, log, IP sets); 1.11.0: App Hosting (qc app …) + Magento staging/push (qc shop …); 1.10.0: SSL certificates (qc ssl …); 1.9.0: qc ips (every address across every product); 1.8.2: qc rdns list shows the colo/BYO blocks you own; 1.8.1: qc tiers + vm create --tier/--storage + qc rdns + qc vm console; 1.8.0: websites + the AI builder (qc web …); 1.7.0: SMTP relay; 1.6.0: managed databases; 1.5.0: storage boxes; 1.4.0: load balancers; 1.3.x: Cloud Firewall + qc update; 1.2.0: dedicated + DNS
 const DEFAULT_URL = 'https://cloud.quickhost.uk';   // (the panel pre-fills this on download)
 const CFG_DIR = path.join(os.homedir(), '.config', 'quickcloud');
 const CFG_FILE = path.join(CFG_DIR, 'config.json');
@@ -229,6 +229,7 @@ async function cmdTemplates(pos) {
 
 async function cmdVm(pos, flags) {
   const sub = (pos.shift() || 'list').toLowerCase();
+  if (sub === 'fw' || sub === 'firewall') return cmdVmFw(pos, flags);
   const powers = { start: 'start', stop: 'stop', shutdown: 'shutdown', reboot: 'reboot' };
   if (sub === 'list' || sub === 'ls') {
     const r = await api('GET', '/api/v1/vms'); const vms = r.vms || [];
@@ -323,7 +324,155 @@ async function cmdVm(pos, flags) {
     const r = await api('DELETE', `/api/v1/vms/${id}`);
     return emit(r, () => say(`delete queued (job ${r.job?.id}).`));
   }
-  fail(`unknown: vm ${sub} — try list, show, create, start, stop, shutdown, reboot, rename, resize, delete, wait, ssh`);
+  fail(`unknown: vm ${sub} — try list, show, create, start, stop, shutdown, reboot, rename, resize, delete, wait, ssh, console, fw`);
+}
+
+// --- A VM's own firewall --------------------------------------------------------
+// qc vm fw <vm-id> …  = the rules on ONE cloud server (the panel's Firewall tab).
+// NOT the Cloud Firewall product - that is `qc fw`. Thin calls onto
+// /api/v1/vms/{id}/firewall*; the panel validates every field, this only shapes
+// the request. A VM id / set name goes into a URL, so both are charset-checked here.
+const VMFW_LOG = ['nolog', 'emerg', 'alert', 'crit', 'err', 'warning', 'notice', 'info', 'debug'];
+const VMFW_ACTIONS = ['ACCEPT', 'DROP', 'REJECT'];
+const VMFW_SET_RE = /^[A-Za-z][A-Za-z0-9_-]{1,63}$/;
+const VMFW_RULE_FLAGS = '[--port <p>] [--proto tcp|udp|icmp] [--from <ip|cidr|+set>] [--to <ip|cidr|+set>] [--sport <p>] [--outbound] [--block|--reject] [--log <level>] [--comment "…"] [--disabled]';
+// A flag that must carry a value ("--from" with nothing after it parses as true).
+function flagVal(flags, k) { const v = flags[k]; if (v === true) fail(`--${k} needs a value`); return v == null ? undefined : String(v); }
+// A switch that takes no value ("--block 203.0.113.5" would swallow the address).
+function flagOn(flags, k) { const v = flags[k]; if (v == null) return false; if (v !== true) fail(`--${k} takes no value (got "${v}")`); return true; }
+// Build a rule body from flags. `base` = the rule being edited: its fields stay
+// unless a flag replaces them, and the word "any" clears one.
+function vmFwRule(flags, base = null) {
+  const b = base || {};
+  const pick = (names, old) => { for (const k of names) { const v = flagVal(flags, k); if (v !== undefined) return v.toLowerCase() === 'any' ? '' : v; } return old == null ? '' : String(old); };
+  let action = flagOn(flags, 'block') ? 'DROP' : flagOn(flags, 'reject') ? 'REJECT' : flagOn(flags, 'allow') ? 'ACCEPT' : String(flagVal(flags, 'action') || b.action || 'ACCEPT').toUpperCase();
+  if (action === 'ALLOW') action = 'ACCEPT'; if (action === 'BLOCK') action = 'DROP';
+  if (!VMFW_ACTIONS.includes(action)) fail('--action must be accept, drop or reject');
+  const type = flagOn(flags, 'outbound') ? 'out' : flagOn(flags, 'inbound') ? 'in' : String(flagVal(flags, 'direction') || b.type || 'in').toLowerCase();
+  if (type !== 'in' && type !== 'out') fail('--direction must be in or out');
+  const dport = pick(['port', 'dport'], b.dport), sport = pick(['sport'], b.sport);
+  let proto = pick(['proto'], b.proto).toLowerCase();
+  if (!proto && (dport || sport) && !b.macro) proto = 'tcp';       // a port needs a protocol - tcp unless told otherwise
+  const source = pick(['from', 'source'], b.source), dest = pick(['to', 'dest'], b.dest);
+  const log = pick(['log'], b.log).toLowerCase();
+  if (log && !VMFW_LOG.includes(log)) fail(`--log must be one of: ${VMFW_LOG.join(', ')}`);
+  const cFlag = flagVal(flags, 'comment') ?? flagVal(flags, 'label');
+  const comment = cFlag !== undefined ? cFlag : (b.comment == null ? '' : String(b.comment));
+  const rule = { type, action, enable: flagOn(flags, 'disabled') ? false : flagOn(flags, 'enabled') ? true : (base ? Number(b.enable) !== 0 : true) };
+  if (b.macro) rule.macro = b.macro;
+  if (b.iface) rule.iface = b.iface;
+  if (proto) rule.proto = proto;
+  if (dport) rule.dport = dport;
+  if (sport) rule.sport = sport;
+  if (source) rule.source = source;
+  if (dest) rule.dest = dest;
+  if (log) rule.log = log;
+  if (comment) rule.comment = comment;
+  return rule;
+}
+function vmFwOptionLines(o = {}) {
+  const on = (v) => (Number(v) ? 'on' : 'off');
+  say(`firewall : ${on(o.enable)} · default inbound ${o.policy_in || '—'} · default outbound ${o.policy_out || '—'}`);
+  say(`logging  : inbound ${o.log_level_in || 'nolog'} · outbound ${o.log_level_out || 'nolog'}`);
+  say(`allow    : DHCP ${on(o.dhcp)} · NDP ${on(o.ndp)} · router adverts ${on(o.radv)}`);
+}
+function vmFwRuleTable(rules = []) {
+  if (!rules.length) return say('no rules.');
+  table(['POS', 'ON', 'DIR', 'ACTION', 'PROTO', 'PORT', 'FROM', 'TO', 'LOG', 'COMMENT'], rules.map((x) => [x.pos, Number(x.enable) === 0 ? 'no' : 'yes', x.type, x.action, x.macro || x.proto || 'any', x.dport || 'any', x.source || 'any', x.dest || 'any', x.log || 'nolog', `${x.managed ? '[locked] ' : ''}${x.comment || ''}`]));
+}
+async function cmdVmFw(pos, flags) {
+  const usage = 'qc vm fw <vm-id> [show | add | edit <pos> | rm <pos> | enable|disable <pos> | move <pos> <to> | options | log | sets]';
+  const idArg = String(need(pos[0], usage));
+  const act = (pos[1] || 'show').toLowerCase();
+  // `add` takes several servers at once (101,102,103); everything else is one server.
+  const ids = idArg.split(',');
+  if (!ids.every((x) => /^\d+$/.test(x))) fail(`"${idArg}" is not a VM id - see  qc vm list`);
+  if (ids.length > 1 && act !== 'add') fail('several VM ids (101,102) only work with add');
+  const id = ids[0];
+  const base = `/api/v1/vms/${id}/firewall`;
+  const posArg = (v, u) => { const p = String(need(v, u)); if (!/^\d+$/.test(p)) fail(`"${p}" is not a rule position - see  qc vm fw ${id}`); return p; };
+  const ruleAt = async (p) => { const r = await api('GET', base); const x = (r.rules || []).find((y) => Number(y.pos) === Number(p)); if (!x) fail(`no rule at position ${p} - see  qc vm fw ${id}`); if (x.managed) fail('that rule is locked and cannot be changed.'); return x; };
+
+  if (act === 'show' || act === 'list' || act === 'ls' || act === 'rules') {
+    const r = await api('GET', base);
+    return emit(r, () => { vmFwOptionLines(r.options); say(''); vmFwRuleTable(r.rules); });
+  }
+  if (act === 'add') {
+    const rule = vmFwRule(flags);
+    if (!rule.proto && !rule.dport && !rule.sport && !rule.source && !rule.dest && !flagOn(flags, 'any')) {
+      fail(`that rule would ${rule.action === 'ACCEPT' ? 'allow' : 'block'} ALL ${rule.type === 'in' ? 'inbound' : 'outbound'} traffic - name a --port, --proto, --from or --to, or add --any if you mean it.\n  usage: qc vm fw <vm-id>[,<vm-id>…] add ${VMFW_RULE_FLAGS}`);
+    }
+    const out = {};
+    for (const vm of ids) {                             // one request per server - not all-or-nothing
+      const r = await api('POST', `/api/v1/vms/${vm}/firewall/rules`, rule);
+      out[vm] = r;
+      if (!JSON_OUT) say(`rule added to VM ${vm} (${(r.rules || []).length} rules now).`);
+    }
+    if (JSON_OUT) say(JSON.stringify(ids.length === 1 ? out[id] : { vms: out }, null, 2));
+    return;
+  }
+  if (act === 'edit' || act === 'set') {
+    const p = posArg(pos[2], `qc vm fw <vm-id> edit <pos> ${VMFW_RULE_FLAGS}   ("any" clears a field)`);
+    const rule = vmFwRule(flags, await ruleAt(p));
+    const r = await api('PUT', `${base}/rules/${p}`, rule);
+    return emit(r, () => { say(`rule ${p} updated.`); vmFwRuleTable(r.rules); });
+  }
+  if (act === 'enable' || act === 'disable') {
+    const p = posArg(pos[2], `qc vm fw <vm-id> ${act} <pos>`);
+    const rule = vmFwRule({}, await ruleAt(p)); rule.enable = act === 'enable';
+    const r = await api('PUT', `${base}/rules/${p}`, rule);
+    return emit(r, () => say(`rule ${p} ${act}d.`));
+  }
+  if (act === 'rm' || act === 'delete') {
+    const p = posArg(pos[2], 'qc vm fw <vm-id> rm <pos>');
+    const r = await api('DELETE', `${base}/rules/${p}`);
+    return emit(r, () => say(`rule ${p} removed (${(r.rules || []).length} left). Positions have shifted - check  qc vm fw ${id}  before removing another.`));
+  }
+  if (act === 'move') {
+    const p = posArg(pos[2], 'qc vm fw <vm-id> move <pos> <new-pos>');
+    const to = posArg(pos[3], 'qc vm fw <vm-id> move <pos> <new-pos>');
+    const r = await api('POST', `${base}/rules/${p}/move`, { moveto: +to });
+    return emit(r, () => { say(`rule moved ${p} → ${to}.`); vmFwRuleTable(r.rules); });
+  }
+  if (act === 'options' || act === 'opts') {
+    const body = {};
+    for (const [flag, key] of [['policy-in', 'policy_in'], ['policy-out', 'policy_out']]) {
+      const v = flagVal(flags, flag); if (v === undefined) continue;
+      if (!VMFW_ACTIONS.includes(v.toUpperCase())) fail(`--${flag} must be accept, drop or reject`);
+      body[key] = v.toUpperCase();
+    }
+    for (const [flag, key] of [['log-in', 'log_level_in'], ['log-out', 'log_level_out']]) {
+      const v = flagVal(flags, flag); if (v === undefined) continue;
+      if (!VMFW_LOG.includes(v.toLowerCase())) fail(`--${flag} must be one of: ${VMFW_LOG.join(', ')}`);
+      body[key] = v.toLowerCase();
+    }
+    for (const key of ['dhcp', 'ndp', 'radv']) {
+      const v = flagVal(flags, key); if (v === undefined) continue;
+      if (!/^(on|off)$/i.test(v)) fail(`--${key} must be on or off`);
+      body[key] = v.toLowerCase() === 'on';
+    }
+    if (!Object.keys(body).length) { const r = await api('GET', base); return emit({ options: r.options }, () => vmFwOptionLines(r.options)); }
+    const r = await api('PUT', `${base}/options`, body);
+    return emit(r, () => { say('options saved.'); vmFwOptionLines(r.options); });
+  }
+  if (act === 'log' || act === 'logs') {
+    const limit = flagVal(flags, 'limit');
+    if (limit !== undefined && !/^\d{1,4}$/.test(limit)) fail('--limit must be a number');
+    const r = await api('GET', `${base}/log${limit ? `?limit=${limit}` : ''}`);
+    return emit(r, () => say((r.log || []).map((l) => l.t).join('\n') || 'no log lines. Traffic is only recorded once a log level is set (options --log-in, or --log on a rule).'));
+  }
+  if (act === 'sets' || act === 'ipsets' || act === 'set-list') {
+    const s = (pos[2] || 'list').toLowerCase();
+    const setName = (v, u) => { const n = String(need(v, u)); if (!VMFW_SET_RE.test(n)) fail('an IP set name starts with a letter and uses only letters, numbers, - or _'); return n; };
+    if (s === 'list' || s === 'ls') { const r = await api('GET', `${base}/ipsets`); return emit(r, () => ((r.ipsets || []).length ? table(['NAME', 'COMMENT'], r.ipsets.map((x) => [x.name, x.comment || ''])) : say(`no IP sets.  Create one:  qc vm fw ${id} sets create office`))); }
+    if (s === 'create' || s === 'new') { const n = setName(pos[3], 'qc vm fw <vm-id> sets create <name> [--comment "…"]'); const r = await api('POST', `${base}/ipsets`, { name: n, comment: flagVal(flags, 'comment') }); return emit(r, () => say(`IP set ${n} created - add addresses:  qc vm fw ${id} sets add ${n} <ip|cidr>`)); }
+    if (s === 'show' || s === 'get') { const n = setName(pos[3], 'qc vm fw <vm-id> sets show <name>'); const r = await api('GET', `${base}/ipsets/${n}`); return emit(r, () => ((r.entries || []).length ? table(['ADDRESS', 'COMMENT'], r.entries.map((x) => [x.cidr, x.comment || ''])) : say('empty.'))); }
+    if (s === 'add') { const n = setName(pos[3], 'qc vm fw <vm-id> sets add <name> <ip|cidr> [--comment "…"]'); const cidr = need(pos[4], 'qc vm fw <vm-id> sets add <name> <ip|cidr> [--comment "…"]'); const r = await api('POST', `${base}/ipsets/${n}/entries`, { cidr, comment: flagVal(flags, 'comment') }); return emit(r, () => say(`${cidr} added to ${n} (${(r.entries || []).length} entries).`)); }
+    if (s === 'remove' || s === 'del') { const n = setName(pos[3], 'qc vm fw <vm-id> sets remove <name> <ip|cidr>'); const cidr = need(pos[4], 'qc vm fw <vm-id> sets remove <name> <ip|cidr>'); const r = await api('POST', `${base}/ipsets/${n}/entries/delete`, { cidr }); return emit(r, () => say(`${cidr} removed from ${n}.`)); }
+    if (s === 'rm' || s === 'delete') { const n = setName(pos[3], 'qc vm fw <vm-id> sets rm <name> --yes'); if (!flags.yes) fail(`re-run with --yes to delete the IP set ${n}`); const r = await api('DELETE', `${base}/ipsets/${n}`); return emit(r, () => say(`IP set ${n} deleted.`)); }
+    fail(`unknown: vm fw sets ${s} — try list, create, show, add, remove, rm`);
+  }
+  fail(`unknown: vm fw ${act} — try show, add, edit, rm, enable, disable, move, options, log, sets`);
 }
 
 async function pollJob(id) {
@@ -1665,7 +1814,7 @@ function need(v, usage) { if (v == null || v === '') fail(`usage: ${usage}`); re
 // `qc __complete <cword> <words…>`, so completion always tracks the command tree.
 const COMPLETE_TOP = ['config', 'whoami', 'templates', 'tiers', 'ips', 'rdns', 'vm', 'net', 'snap', 'backup', 'preset', 'dedi', 'fw', 'lb', 'box', 'ssl', 'app', 'shop', 'db', 'relay', 'web', 'dns', 'job', 'reseller', 'update', 'completion', 'help', 'version'];
 const COMPLETE_SUB = {
-  vm: ['list', 'show', 'create', 'start', 'stop', 'shutdown', 'reboot', 'rename', 'resize', 'delete', 'wait', 'ssh', 'console'],
+  vm: ['list', 'show', 'create', 'start', 'stop', 'shutdown', 'reboot', 'rename', 'resize', 'delete', 'wait', 'ssh', 'console', 'fw'],
   net: ['list', 'create', 'free-ips', 'attach', 'detach', 'rm'],
   snap: ['list', 'create', 'rollback', 'rm'],
   backup: ['list', 'create', 'restore', 'rm'],
@@ -1695,6 +1844,9 @@ function cmdComplete(raw) {
   if (cword <= 1) c = COMPLETE_TOP;
   else if (cword === 2 && COMPLETE_SUB[cmd]) c = COMPLETE_SUB[cmd];
   else if (cmd === 'config' && sub === 'set' && cword === 3) c = ['url', 'token'];
+  else if (cmd === 'vm' && sub === 'fw' && cword === 4) c = ['show', 'add', 'edit', 'rm', 'enable', 'disable', 'move', 'options', 'log', 'sets'];
+  else if (cmd === 'vm' && sub === 'fw' && words[4] === 'sets' && cword === 5) c = ['list', 'create', 'show', 'add', 'remove', 'rm'];
+  else if (cmd === 'vm' && sub === 'fw' && cur.startsWith('-')) c = ['--port', '--proto', '--from', '--to', '--sport', '--outbound', '--block', '--reject', '--log', '--comment', '--disabled', '--any', '--policy-in', '--policy-out', '--log-in', '--log-out', '--dhcp', '--ndp', '--radv', '--limit', '--yes'];
   else if (cmd === 'reseller' && sub === 'customers' && cword === 3) c = ['list', 'create', 'show', 'suspend', 'resume', 'delete', 'sso'];
   else if (cmd === 'completion' && cword === 2) c = ['bash', 'zsh'];
   else if (cmd === 'vm' && sub === 'create' && cur.startsWith('-')) c = ['--name', '--vcpu', '--ram', '--disk', '--os', '--ssh-key', '--user', '--password', '--user-data', '--user-data-file', '--preset', '--priv-net', '--priv-ip', '--tier', '--storage', '--no-ip', '--wait'];
@@ -1764,6 +1916,20 @@ Usage: qc <command> [args] [--json]
   vm ssh <id> [--user u] [-- ssh args…]     open an SSH session to the VM
   vm console <id> [--raw]           VNC console in your browser (--raw: websocket URL + password for your own noVNC)
   vm delete <id> --yes
+
+  vm fw <vm-id>                     a server's own firewall: default policies + the rules, in order (first match wins)
+  vm fw <vm-id>[,<vm-id>…] add [--port <p>] [--proto tcp|udp|icmp] [--from <ip|cidr|+set>] [--to <ip|cidr|+set>]
+            [--sport <p>] [--outbound] [--block|--reject] [--log <level>] [--comment "…"] [--disabled]
+                                    add a rule (default: allow, inbound, tcp when a port is named); several ids = same rule on each
+  vm fw <vm-id> edit <pos> [same flags]     change a rule ("any" clears a field, e.g. --from any)
+  vm fw <vm-id> enable|disable|rm <pos>
+  vm fw <vm-id> move <pos> <new-pos>
+  vm fw <vm-id> options [--policy-in accept|drop|reject] [--policy-out …] [--log-in <level>] [--log-out <level>]
+            [--dhcp on|off] [--ndp on|off] [--radv on|off]          no flags = show them
+  vm fw <vm-id> log [--limit n]     recent firewall log lines
+  vm fw <vm-id> sets [list | create <name> | show <name> | add <name> <ip|cidr> | remove <name> <ip|cidr> | rm <name> --yes]
+                                    IP sets - use one in a rule as  --from +name
+                                    (the Cloud Firewall appliance is a different product:  qc fw …)
 
   net list                          list your private networks
   net create <label> --cidr <CIDR> [--gateway <ip>]
