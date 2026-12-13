@@ -18,7 +18,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
-const VERSION = '1.13.0';   // 1.13.0: qc vm fw export / import + workspace IP sets (qc ipset …); 1.12.0: a VM's own firewall (qc vm fw <vm-id> …: rules, options, log, IP sets); 1.11.0: App Hosting (qc app …) + Magento staging/push (qc shop …); 1.10.0: SSL certificates (qc ssl …); 1.9.0: qc ips (every address across every product); 1.8.2: qc rdns list shows the colo/BYO blocks you own; 1.8.1: qc tiers + vm create --tier/--storage + qc rdns + qc vm console; 1.8.0: websites + the AI builder (qc web …); 1.7.0: SMTP relay; 1.6.0: managed databases; 1.5.0: storage boxes; 1.4.0: load balancers; 1.3.x: Cloud Firewall + qc update; 1.2.0: dedicated + DNS
+const VERSION = '1.13.1';   // 1.13.1: qc vm fw log shows the NEWEST lines; 1.13.0: qc vm fw export / import + workspace IP sets (qc ipset …); 1.12.0: a VM's own firewall (qc vm fw <vm-id> …: rules, options, log, IP sets); 1.11.0: App Hosting (qc app …) + Magento staging/push (qc shop …); 1.10.0: SSL certificates (qc ssl …); 1.9.0: qc ips (every address across every product); 1.8.2: qc rdns list shows the colo/BYO blocks you own; 1.8.1: qc tiers + vm create --tier/--storage + qc rdns + qc vm console; 1.8.0: websites + the AI builder (qc web …); 1.7.0: SMTP relay; 1.6.0: managed databases; 1.5.0: storage boxes; 1.4.0: load balancers; 1.3.x: Cloud Firewall + qc update; 1.2.0: dedicated + DNS
 const DEFAULT_URL = 'https://cloud.quickhost.uk';   // (the panel pre-fills this on download)
 const CFG_DIR = path.join(os.homedir(), '.config', 'quickcloud');
 const CFG_FILE = path.join(CFG_DIR, 'config.json');
@@ -456,10 +456,11 @@ async function cmdVmFw(pos, flags) {
     return emit(r, () => { say('options saved.'); vmFwOptionLines(r.options); });
   }
   if (act === 'log' || act === 'logs') {
-    const limit = flagVal(flags, 'limit');
-    if (limit !== undefined && !/^\d{1,4}$/.test(limit)) fail('--limit must be a number');
-    const r = await api('GET', `${base}/log${limit ? `?limit=${limit}` : ''}`);
-    return emit(r, () => say((r.log || []).map((l) => l.t).join('\n') || 'no log lines. Traffic is only recorded once a log level is set (options --log-in, or --log on a rule).'));
+    const limit = flagVal(flags, 'limit') || '50';
+    if (!/^\d{1,3}$/.test(limit) || +limit < 1 || +limit > 500) fail('--limit must be a number from 1 to 500');
+    // The NEWEST lines (oldest of them first, like tail). --oldest reads from the start of the log instead.
+    const r = await api('GET', `${base}/log?limit=${limit}${flagOn(flags, 'oldest') ? '' : '&latest=1'}`);
+    return emit(r, () => { say((r.log || []).map((l) => l.t).join('\n') || 'no log lines. Traffic is only recorded once a log level is set (options --log-in, or --log on a rule).'); if (r.latest && r.complete === false) say('\n(the log is very long - these may not be the very newest lines)'); });
   }
   // Export = the same file the panel's Export button downloads (options + rules, no positions,
   // never the locked rule). Import REPLACES every rule on the server with the file's.
@@ -1905,7 +1906,7 @@ function cmdComplete(raw) {
   else if (cmd === 'config' && sub === 'set' && cword === 3) c = ['url', 'token'];
   else if (cmd === 'vm' && sub === 'fw' && cword === 4) c = ['show', 'add', 'edit', 'rm', 'enable', 'disable', 'move', 'options', 'log', 'sets', 'export', 'import'];
   else if (cmd === 'vm' && sub === 'fw' && words[4] === 'sets' && cword === 5) c = ['list', 'create', 'show', 'add', 'remove', 'rm'];
-  else if (cmd === 'vm' && sub === 'fw' && cur.startsWith('-')) c = ['--port', '--proto', '--from', '--to', '--sport', '--outbound', '--block', '--reject', '--log', '--comment', '--disabled', '--any', '--policy-in', '--policy-out', '--log-in', '--log-out', '--dhcp', '--ndp', '--radv', '--limit', '--out', '--file', '--rules-only', '--yes'];
+  else if (cmd === 'vm' && sub === 'fw' && cur.startsWith('-')) c = ['--port', '--proto', '--from', '--to', '--sport', '--outbound', '--block', '--reject', '--log', '--comment', '--disabled', '--any', '--policy-in', '--policy-out', '--log-in', '--log-out', '--dhcp', '--ndp', '--radv', '--limit', '--out', '--file', '--rules-only', '--oldest', '--yes'];
   else if (cmd === 'ipset' && cword === 2) c = ['list', 'create', 'show', 'add', 'import', 'remove', 'rm'];
   else if (cmd === 'ipset' && cur.startsWith('-')) c = ['--comment', '--file', '--yes'];
   else if (cmd === 'reseller' && sub === 'customers' && cword === 3) c = ['list', 'create', 'show', 'suspend', 'resume', 'delete', 'sso'];
@@ -1988,7 +1989,7 @@ Usage: qc <command> [args] [--json]
   vm fw <vm-id> move <pos> <new-pos>
   vm fw <vm-id> options [--policy-in accept|drop|reject] [--policy-out …] [--log-in <level>] [--log-out <level>]
             [--dhcp on|off] [--ndp on|off] [--radv on|off]          no flags = show them
-  vm fw <vm-id> log [--limit n]     recent firewall log lines
+  vm fw <vm-id> log [--limit n] [--oldest]  the newest firewall log lines (50 unless --limit, up to 500); --oldest = from the start of the log
   vm fw <vm-id> sets [list | create <name> | show <name> | add <name> <ip|cidr> | remove <name> <ip|cidr> | rm <name> --yes]
                                     IP sets on this one server - use one in a rule as  --from +name
   vm fw <vm-id> export [--out <file>]       save the options + rules as JSON (the panel's Export file)

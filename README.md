@@ -156,7 +156,7 @@ server to record traffic handled by the default policy, then read it back:
 ```sh
 qc vm fw 101 edit 2 --log info                # levels: nolog, emerg, alert, crit, err, warning, notice, info, debug
 qc vm fw 101 options --log-in info            # inbound traffic that hits the default policy (--log-out for outbound)
-qc vm fw 101 log --limit 50
+qc vm fw 101 log                              # the newest 50 lines (--limit up to 500; --oldest = from the start of the log)
 ```
 
 Good to know: a new rule is added at the **top** of the list (under the locked
