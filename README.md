@@ -137,7 +137,10 @@ qc vm fw 101 options --log-in info            # inbound traffic that hits the de
 qc vm fw 101 log --limit 50
 ```
 
-Good to know: the firewall is always on and cannot be switched off. Before you set
+Good to know: a new rule is added at the **top** of the list (under the locked
+outbound-email rule, if your server has one), so it takes priority over the rules
+already there - use `move` if it belongs lower down.
+The firewall is always on and cannot be switched off. Before you set
 the inbound policy to `drop`, add the rule for your own SSH / RDP access first - the
 console in the panel still works if you lock yourself out. `add` with several
 server ids sends one request per server, so if one fails the earlier ones stay.

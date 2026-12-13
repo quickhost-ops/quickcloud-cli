@@ -406,7 +406,7 @@ async function cmdVmFw(pos, flags) {
     for (const vm of ids) {                             // one request per server - not all-or-nothing
       const r = await api('POST', `/api/v1/vms/${vm}/firewall/rules`, rule);
       out[vm] = r;
-      if (!JSON_OUT) say(`rule added to VM ${vm} (${(r.rules || []).length} rules now).`);
+      if (!JSON_OUT) say(`rule added to VM ${vm} at the top (${(r.rules || []).length} rules now).`);
     }
     if (JSON_OUT) say(JSON.stringify(ids.length === 1 ? out[id] : { vms: out }, null, 2));
     return;
@@ -1921,6 +1921,7 @@ Usage: qc <command> [args] [--json]
   vm fw <vm-id>[,<vm-id>…] add [--port <p>] [--proto tcp|udp|icmp] [--from <ip|cidr|+set>] [--to <ip|cidr|+set>]
             [--sport <p>] [--outbound] [--block|--reject] [--log <level>] [--comment "…"] [--disabled]
                                     add a rule (default: allow, inbound, tcp when a port is named); several ids = same rule on each
+                                    a new rule goes to the TOP (position 0) - use move to reorder
   vm fw <vm-id> edit <pos> [same flags]     change a rule ("any" clears a field, e.g. --from any)
   vm fw <vm-id> enable|disable|rm <pos>
   vm fw <vm-id> move <pos> <new-pos>
