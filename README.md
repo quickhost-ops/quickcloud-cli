@@ -48,6 +48,12 @@ qc vm create --name web1 --vcpu 2 --ram 4 --disk 40 --os ubuntu-24 \
              --user ubuntu --password 'ChangeMe-123!' \
              --ssh-key "ssh-ed25519 AAAA…" \
              --user-data-file cloud-init.yml --wait
+qc vm create --name web3 --vcpu 2 --ram 4 --disk 40 --os ubuntu-24 --open-access
+                                # every port starts closed; --open-access opens SSH (RDP on Windows) from anywhere
+qc vm create --name web4 --vcpu 2 --ram 4 --disk 40 --os ubuntu-24 --access-from 203.0.113.5
+                                # ...or from one address, a range (203.0.113.0/24) or an IP set (set:office) only
+qc vm create --name web5 --vcpu 2 --ram 4 --disk 40 --os ubuntu-24 --rule-template "Web Server"
+                                # put one of your firewall rule templates (or an example: ex-web) on it at first boot
 qc tiers                        # the tiers you can build on, with your rates (HA vs standard)
 qc vm create --name web2 --vcpu 2 --ram 4 --disk 40 --os ubuntu-24 --tier standard
                                 # no --tier = the default tier, which is the HA one
@@ -136,6 +142,40 @@ qc ipset rm office --yes                      # refused while a rule still uses 
 A set can also live on one server only (`qc vm fw 101 sets create|add|show|remove|rm …`,
 used in a rule as `+name`) - handy for a one-off, but a workspace set is the one to
 pick when several servers share the same list.
+
+**Rule templates** are a named list of firewall rules you keep once and put on any
+server - "Web Server": 80 and 443, SSH from the office. We ship a few ready-made
+examples (`ex-web`, `ex-mail`, `ex-cpanel`, `ex-ping`) and you can make your own. A
+template is named by its key or its name:
+
+```sh
+qc rule-template list                                     # yours + the ready-made examples
+qc rule-template create "Web Server" --copy ex-web        # an editable copy of an example
+qc rule-template create "Office SSH" --macro SSH --from set:office   # ...or a new one with its first rule
+qc rule-template add "Web Server" --port 8080 --note "Admin"
+qc rule-template add "Web Server" --macro SSH --from 203.0.113.0/24
+qc rule-template show "Web Server"                        # its rules + the servers it is on
+qc rule-template drop "Web Server" 3                      # remove rule 3
+qc rule-template create "From web1" --from-vm 101         # save a server's current rules as a template
+qc rule-template export "Web Server" --out web.json       # edit the file, then:
+qc rule-template edit "Web Server" --file web.json        # --file REPLACES the template's rules
+qc rule-template rm "Web Server" --yes                    # refused while it is still on a server
+
+qc vm fw 101,102 template apply "Web Server"              # put it on servers, or bring them up to date
+qc vm fw 101 template                                     # the templates on this server
+qc vm fw 101 template remove "Web Server" --yes           # take its rules off (the template is kept)
+```
+
+Editing a template changes **no server** until you apply it there again - `list` and
+`show` mark a server that is waiting as *behind*. Apply makes the template's rules on
+the server match the template in full (added, removed, and put back if they were
+edited by hand); rules you added yourself are never touched. In a template rule,
+`--from` / `--to` take one address, one range or a workspace IP set as `set:<name>`.
+
+If a template chosen with `qc vm create --rule-template` could not be put on the
+server while it was built, the server is still built - without the template's rules,
+never with wider ones. `qc vm create --wait` and `qc vm fw <id>` tell you, and
+`qc vm fw <id> template apply <template>` adds them.
 
 **Export and import** - save a server's whole firewall to a file, or load one:
 

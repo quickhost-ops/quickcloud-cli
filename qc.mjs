@@ -18,7 +18,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
-const VERSION = '1.13.2';   // 1.13.2: qc vm fw … add/edit --macro <name> (DNS, HTTPS, SMTP, Ping… - the panel's Macro box); 1.13.1: qc vm fw log shows the NEWEST lines; 1.13.0: qc vm fw export / import + workspace IP sets (qc ipset …); 1.12.0: a VM's own firewall (qc vm fw <vm-id> …: rules, options, log, IP sets); 1.11.0: App Hosting (qc app …) + Magento staging/push (qc shop …); 1.10.0: SSL certificates (qc ssl …); 1.9.0: qc ips (every address across every product); 1.8.2: qc rdns list shows the colo/BYO blocks you own; 1.8.1: qc tiers + vm create --tier/--storage + qc rdns + qc vm console; 1.8.0: websites + the AI builder (qc web …); 1.7.0: SMTP relay; 1.6.0: managed databases; 1.5.0: storage boxes; 1.4.0: load balancers; 1.3.x: Cloud Firewall + qc update; 1.2.0: dedicated + DNS
+const VERSION = '1.15.0';   // 1.15.0: firewall rule templates (qc rule-template …, qc vm fw <vm-id> template apply|remove|save, qc vm create --rule-template); 1.14.0: qc vm create --open-access (open SSH, or RDP on Windows) and --access-from <ip|range|set:name> (open it from there only); 1.13.2: qc vm fw … add/edit --macro <name> (DNS, HTTPS, SMTP, Ping… - the panel's Macro box); 1.13.1: qc vm fw log shows the NEWEST lines; 1.13.0: qc vm fw export / import + workspace IP sets (qc ipset …); 1.12.0: a VM's own firewall (qc vm fw <vm-id> …: rules, options, log, IP sets); 1.11.0: App Hosting (qc app …) + Magento staging/push (qc shop …); 1.10.0: SSL certificates (qc ssl …); 1.9.0: qc ips (every address across every product); 1.8.2: qc rdns list shows the colo/BYO blocks you own; 1.8.1: qc tiers + vm create --tier/--storage + qc rdns + qc vm console; 1.8.0: websites + the AI builder (qc web …); 1.7.0: SMTP relay; 1.6.0: managed databases; 1.5.0: storage boxes; 1.4.0: load balancers; 1.3.x: Cloud Firewall + qc update; 1.2.0: dedicated + DNS
 const DEFAULT_URL = 'https://cloud.quickhost.uk';   // (the panel pre-fills this on download)
 const CFG_DIR = path.join(os.homedir(), '.config', 'quickcloud');
 const CFG_FILE = path.join(CFG_DIR, 'config.json');
@@ -246,12 +246,24 @@ async function cmdVm(pos, flags) {
     return emit(r, () => say(`${sub} queued (job ${r.job?.id}).`));
   }
   if (sub === 'create' || sub === 'new') {
-    if (!flags.name) fail('usage: qc vm create --name <n> --vcpu <n> --ram <GB> --disk <GB> --os <template> [--ssh-key "<pub>"] [--user u] [--password p] [--user-data-file <path>] [--preset <name>] [--priv-net <id>] [--tier <slug>] [--storage <name>] [--no-ip] [--wait]   (no --tier = the default HA tier; see  qc tiers)');
+    if (!flags.name) fail('usage: qc vm create --name <n> --vcpu <n> --ram <GB> --disk <GB> --os <template> [--ssh-key "<pub>"] [--user u] [--password p] [--user-data-file <path>] [--preset <name>] [--priv-net <id>] [--tier <slug>] [--storage <name>] [--no-ip] [--open-access | --access-from <ip|range|set:name>] [--rule-template <key|name>] [--wait]   (no --tier = the default HA tier; see  qc tiers)');
     if (!flags.os) fail('missing --os <template> — run `qc templates` to list them');
     const body = { name: flags.name, template: flags.os, vcpu: +flags.vcpu || 1, ram_mb: Math.round((+flags.ram || 1) * 1024), disk_gb: +flags.disk || 20, fields: {} };
     if (flags.tier || flags.cluster) body.cluster = flags.tier || flags.cluster;   // omitted = the default (HA) tier - see `qc tiers`
     if (flags.storage) body.storage = flags.storage;
     if (flags['no-ip']) body.ip = 'none';
+    // The server starts with every port closed. --open-access opens SSH (RDP on Windows) from anywhere;
+    // --access-from opens it from ONE address, range or workspace IP set (set:<name>) only. The panel checks the value.
+    const from = flags['access-from'] ?? flags['ssh-from'];
+    if (from === true || from === '') fail('--access-from needs a value: an IP address, a range (203.0.113.0/24) or set:<ip-set-name>');
+    if (from != null) { body.openAccessPort = true; body.accessSource = String(from); }
+    else if (flags['open-access'] || flags['open-ssh']) body.openAccessPort = true;
+    // --rule-template puts one of your firewall rule templates (or an example such as ex-web) on the new
+    // server at first boot. A name is looked up here; the panel judges the key. A template that itself
+    // opens SSH / RDP takes the place of the --open-access rule.
+    const tplRef = flags['rule-template'] ?? flags['fw-template'];
+    if (tplRef === true || tplRef === '') fail('--rule-template needs a template key or name - see  qc rule-template list');
+    if (tplRef != null) body.fwTemplate = String((await rtplFind(tplRef, 'qc vm create … --rule-template <key|name>')).key);
     if (flags.user) body.fields.ciuser = flags.user;
     if (flags.password) body.fields.password = flags.password;
     if (flags['ssh-key']) body.fields.sshkeys = flags['ssh-key'];
@@ -266,7 +278,10 @@ async function cmdVm(pos, flags) {
       const j = await pollJob(r.job.id);
       if (j.status === 'failed') fail(`build failed — ${j.error || 'see panel'}`);
       const d = await api('GET', `/api/v1/vms/${r.vm.id}`); const v = d.vm || {};
-      return emit(d, () => say(`ready: VM #${v.id} '${v.name}' [${v.status}]  ipv4: ${v.ipv4 || '—'}`));
+      // The build never fails over a rule template: if its rules could not be written the server is up WITHOUT them. Say so.
+      const tf = body.fwTemplate ? (await api('GET', `/api/v1/vms/${r.vm.id}/firewall`)).template_failed : null;
+      if (tf) d.template_failed = tf;
+      return emit(d, () => { say(`ready: VM #${v.id} '${v.name}' [${v.status}]  ipv4: ${v.ipv4 || '—'}`); if (tf) vmFwTplFailLine(v.id, tf); });
     }
     return emit(r, () => say(`creating '${body.name}' — VM #${r.vm?.id}, job ${r.job?.id}. Poll:  qc job get ${r.job?.id}`));
   }
@@ -382,16 +397,27 @@ function vmFwOptionLines(o = {}) {
 }
 function vmFwRuleTable(rules = []) {
   if (!rules.length) return say('no rules.');
-  table(['POS', 'ON', 'DIR', 'ACTION', 'PROTO', 'PORT', 'FROM', 'TO', 'LOG', 'COMMENT'], rules.map((x) => [x.pos, Number(x.enable) === 0 ? 'no' : 'yes', x.type, x.action, x.macro || x.proto || 'any', x.dport || 'any', x.source || 'any', x.dest || 'any', x.log || 'nolog', `${x.managed ? '[locked] ' : ''}${x.comment || ''}`]));
+  table(['POS', 'ON', 'DIR', 'ACTION', 'PROTO', 'PORT', 'FROM', 'TO', 'LOG', 'COMMENT'], rules.map((x) => [x.pos, Number(x.enable) === 0 ? 'no' : 'yes', x.type, x.action, x.macro || x.proto || 'any', x.dport || 'any', x.source || 'any', x.dest || 'any', x.log || 'nolog', `${x.managed ? '[locked] ' : ''}${x.template ? `[from ${x.template.name || 'a deleted template'}] ` : ''}${x.comment || ''}`]));
+}
+// The create-failure notice: the template chosen at create is NOT on the server (nothing wider was opened instead).
+function vmFwTplFailLine(id, tf) {
+  say(`\nwarning: the rule template ${tf.name ? `"${tf.name}"` : tf.key} was NOT applied when this server was built - its ports are still closed.`);
+  say(tf.gone ? '  That template has since been deleted - add the rules you need:  qc vm fw ' + id + ' add …' : `  Apply it now:  qc vm fw ${id} template apply ${tf.key}`);
+}
+function vmFwTemplateLines(id, r) {
+  const on = r.templates || [];
+  if (on.length) say(`\ntemplates: ${on.map((t) => `${t.name || 'deleted template'} [${t.key}]${t.behind ? ' - behind, apply again' : ''}`).join(', ')}`);
+  if (r.template_failed) vmFwTplFailLine(id, r.template_failed);
 }
 async function cmdVmFw(pos, flags) {
-  const usage = 'qc vm fw <vm-id> [show | add | edit <pos> | rm <pos> | enable|disable <pos> | move <pos> <to> | options | log | sets]';
+  const usage = 'qc vm fw <vm-id> [show | add | edit <pos> | rm <pos> | enable|disable <pos> | move <pos> <to> | options | log | sets | template]';
   const idArg = String(need(pos[0], usage));
   const act = (pos[1] || 'show').toLowerCase();
   // `add` takes several servers at once (101,102,103); everything else is one server.
   const ids = idArg.split(',');
   if (!ids.every((x) => /^\d+$/.test(x))) fail(`"${idArg}" is not a VM id - see  qc vm list`);
-  if (ids.length > 1 && act !== 'add') fail('several VM ids (101,102) only work with add');
+  const tplAct = act === 'template' || act === 'templates' || act === 'tpl';
+  if (ids.length > 1 && act !== 'add' && !(tplAct && String(pos[2] || '').toLowerCase() === 'apply')) fail('several VM ids (101,102) only work with add and template apply');
   const id = ids[0];
   const base = `/api/v1/vms/${id}/firewall`;
   const posArg = (v, u) => { const p = String(need(v, u)); if (!/^\d+$/.test(p)) fail(`"${p}" is not a rule position - see  qc vm fw ${id}`); return p; };
@@ -399,7 +425,36 @@ async function cmdVmFw(pos, flags) {
 
   if (act === 'show' || act === 'list' || act === 'ls' || act === 'rules') {
     const r = await api('GET', base);
-    return emit(r, () => { vmFwOptionLines(r.options); say(''); vmFwRuleTable(r.rules); });
+    return emit(r, () => { vmFwOptionLines(r.options); say(''); vmFwRuleTable(r.rules); vmFwTemplateLines(id, r); });
+  }
+  // Rule templates on this server (qc rule-template … keeps them). apply = make the template's rules here
+  // match the template in full; rules you added by hand are never touched. remove = take its rules off.
+  if (tplAct) {
+    const s = (pos[2] || 'list').toLowerCase();
+    if (s === 'list' || s === 'ls') { const r = await api('GET', base); return emit({ templates: r.templates || [], template_failed: r.template_failed || null }, () => { if (!(r.templates || []).length) say(`no rule template on VM ${id}.  Put one on:  qc vm fw ${id} template apply <key|name>   (qc rule-template list)`); vmFwTemplateLines(id, r); }); }
+    if (s === 'apply') {
+      const t = await rtplFind(pos[3], 'qc vm fw <vm-id>[,<vm-id>…] template apply <key|name>');
+      // One server after another; a refusal stops there (the servers before it are done - apply again is safe).
+      const out = [];
+      for (const vm of ids) { const r = await api('POST', `/api/v1/vms/${vm}/firewall/templates/apply`, { template: String(t.key) }); out.push({ vm: +vm, changed: !!r.applied?.changed, rules: r.rules }); if (!JSON_OUT) say(`VM ${vm}: "${t.name}" ${r.applied?.changed ? 'applied' : 'already up to date - nothing changed'}.`); }
+      return emit(ids.length === 1 ? out[0] : { results: out }, () => { if (ids.length === 1) { say(''); vmFwRuleTable(out[0].rules); } });
+    }
+    if (s === 'remove' || s === 'rm') {
+      const u = 'qc vm fw <vm-id> template remove <key|name> --yes';
+      const ref = String(need(pos[3], u));
+      // A template that has since been deleted can still be taken off a server by its key.
+      const onVm = ((await api('GET', base)).templates || []).find((x) => String(x.key) === ref || String(x.name || '').toLowerCase() === ref.toLowerCase());
+      const t = onVm || await rtplFind(ref, u);
+      if (!flags.yes) fail(`this removes every rule "${t.name || t.key}" put on VM ${id} (rules you added yourself stay) - re-run with --yes`);
+      const r = await api('POST', `${base}/templates/remove`, { template: String(t.key) });
+      return emit(r, () => { say(`${r.removed} rule${r.removed === 1 ? '' : 's'} removed from VM ${id}.`); vmFwRuleTable(r.rules); });
+    }
+    if (s === 'save') {
+      const name = String(need(pos[3], 'qc vm fw <vm-id> template save "<new template name>"'));
+      const r = await api('POST', `${base}/templates/save`, { name });
+      return emit(r, () => say(`rule template "${r.template?.name}" created from VM ${id}'s rules (key ${r.template?.key}, ${(r.template?.rules || []).length} rules${r.skipped ? `, ${r.skipped} left out` : ''}).`));
+    }
+    fail(`unknown: vm fw template ${s} — try list, apply, remove, save`);
   }
   if (act === 'add') {
     const rule = vmFwRule(flags);
@@ -503,7 +558,7 @@ async function cmdVmFw(pos, flags) {
     if (s === 'rm' || s === 'delete') { const n = setName(pos[3], 'qc vm fw <vm-id> sets rm <name> --yes'); if (!flags.yes) fail(`re-run with --yes to delete the IP set ${n}`); const r = await api('DELETE', `${base}/ipsets/${n}`); return emit(r, () => say(`IP set ${n} deleted.`)); }
     fail(`unknown: vm fw sets ${s} — try list, create, show, add, remove, rm`);
   }
-  fail(`unknown: vm fw ${act} — try show, add, edit, rm, enable, disable, move, options, log, sets, export, import`);
+  fail(`unknown: vm fw ${act} — try show, add, edit, rm, enable, disable, move, options, log, sets, template, export, import`);
 }
 
 // --- Workspace IP sets ------------------------------------------------------------
@@ -537,6 +592,134 @@ async function cmdIpset(pos, flags) {
   if (sub === 'remove' || sub === 'del') { const u = 'qc ipset remove <name> <ip|cidr>'; const n = setName(pos[0], u); const cidr = need(pos[1], u); const r = await api('POST', `${base}/${n}/entries/delete`, { cidr }); return emit(r, () => say(`${cidr} removed from ${n} - ${synced(r)}.`)); }
   if (sub === 'rm' || sub === 'delete') { const n = setName(pos[0], 'qc ipset rm <name> --yes'); if (!flags.yes) fail(`re-run with --yes to delete the IP set ${n} (refused while a rule still uses it)`); const r = await api('DELETE', `${base}/${n}`); return emit(r, () => say(`IP set ${n} deleted.`)); }
   fail(`unknown: ipset ${sub} — try list, create, show, add, import, remove, rm`);
+}
+
+// --- Firewall rule templates -------------------------------------------------------
+// qc rule-template …  = a named list of firewall rules kept once and put on any cloud
+// server (the panel's "Rule templates" card). Saving or editing one changes NO server -
+// only  qc vm fw <vm-id> template apply <template>  does. Thin calls onto
+// /api/v1/firewall/templates*; the panel judges every rule, this only shapes the request.
+const RTPL_RULE_FLAGS = '[--macro <name>] [--port <p>] [--proto tcp|udp|icmp] [--from <ip|range|set:name>] [--to <ip|range|set:name>] [--sport <p>] [--outbound] [--block|--reject] [--note "…"] [--disabled]';
+// One template rule from flags (the template vocabulary is narrower than a server rule: no log level, no interface).
+function rtplRule(flags) {
+  let action = flagOn(flags, 'block') ? 'DROP' : flagOn(flags, 'reject') ? 'REJECT' : String(flagVal(flags, 'action') || 'ACCEPT').toUpperCase();
+  if (action === 'ALLOW') action = 'ACCEPT'; if (action === 'BLOCK') action = 'DROP';
+  if (!VMFW_ACTIONS.includes(action)) fail('--action must be accept, drop or reject');
+  const rule = { type: flagOn(flags, 'outbound') ? 'out' : 'in', action, enable: !flagOn(flags, 'disabled') };
+  const macro = flagVal(flags, 'macro'), dport = flagVal(flags, 'port') ?? flagVal(flags, 'dport'), sport = flagVal(flags, 'sport');
+  let proto = (flagVal(flags, 'proto') || '').toLowerCase();
+  if (macro && (proto || dport || sport)) fail(`the ${macro} macro already sets the protocol and port - leave out --proto / --port / --sport`);
+  if (!proto && (dport || sport)) proto = 'tcp';
+  const source = flagVal(flags, 'from') ?? flagVal(flags, 'source'), dest = flagVal(flags, 'to') ?? flagVal(flags, 'dest');
+  const note = flagVal(flags, 'note') ?? flagVal(flags, 'comment');
+  if (macro) rule.macro = macro; if (proto) rule.proto = proto; if (dport) rule.dport = dport; if (sport) rule.sport = sport;
+  if (source) rule.source = source; if (dest) rule.dest = dest; if (note) rule.note = note;
+  return rule;
+}
+const rtplHasRule = (flags) => ['macro', 'port', 'dport', 'proto', 'from', 'source', 'to', 'dest', 'sport'].some((k) => flags[k] != null);
+function rtplRulesFromFile(file) {
+  let doc; try { doc = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { fail(`could not read ${file} as JSON (${e?.message || e})`); }
+  const rules = Array.isArray(doc) ? doc : doc && doc.rules;
+  if (!Array.isArray(rules)) fail(`${file} has no list of rules - use a file made by  qc rule-template export <template>`);
+  return rules;
+}
+function rtplRuleTable(rules = []) {
+  if (!rules.length) return say('no rules.');
+  table(['#', 'ON', 'DIR', 'ACTION', 'PROTO', 'PORT', 'FROM', 'TO', 'NOTE'], rules.map((x, i) => [i + 1, x.enable === 0 || x.enable === false ? 'no' : 'yes', x.type, x.action, x.macro || x.proto || 'any', x.dport || 'any', x.source || 'any', x.dest || 'any', x.note || '']));
+}
+// A template by its key ("12", "ex-web") or its name. Your own win over an example of the same name.
+async function rtplFind(ref, usage) {
+  const want = String(need(ref, usage)).trim();
+  const r = await api('GET', '/api/v1/firewall/templates');
+  const all = [...(r.templates || []), ...(r.examples || [])];
+  const hit = all.find((t) => String(t.key) === want) || all.find((t) => String(t.name).toLowerCase() === want.toLowerCase());
+  if (!hit) fail(`no rule template "${want}" - see  qc rule-template list`);
+  return hit;
+}
+// "Nothing changes on a server until you apply" - said after every edit that leaves servers behind.
+function rtplBehindLine(t) {
+  const on = (t.servers || []);
+  if (on.length) say(`on ${on.length} server${on.length === 1 ? '' : 's'} (${on.map((v) => v.name).join(', ')}) - nothing changes there until you apply it:  qc vm fw ${on.map((v) => v.id).join(',')} template apply ${t.key}`);
+}
+async function cmdRuleTemplate(pos, flags) {
+  const sub = (pos.shift() || 'list').toLowerCase();
+  const base = '/api/v1/firewall/templates';
+  if (sub === 'list' || sub === 'ls') {
+    const r = await api('GET', base);
+    const row = (t) => [t.key, t.name, (t.rules || []).length, (t.servers || []).map((v) => `${v.name}${v.behind ? ' (behind)' : ''}`).join(', ') || '—', t.comment || ''];
+    return emit(r, () => {
+      if ((r.templates || []).length) table(['KEY', 'NAME', 'RULES', 'ON SERVERS', 'COMMENT'], r.templates.map(row)); else say('no rule templates of your own yet.  Copy an example:  qc rule-template create "Web Server" --copy ex-web');
+      say('\nready-made examples:'); table(['KEY', 'NAME', 'RULES', 'ON SERVERS', 'COMMENT'], (r.examples || []).map(row));
+      say('\nput one on a server:  qc vm fw <vm-id> template apply <key|name>     on a new server:  qc vm create … --rule-template <key|name>');
+    });
+  }
+  if (sub === 'show' || sub === 'get') {
+    const t = await rtplFind(pos[0], 'qc rule-template show <key|name>');
+    return emit({ template: t }, () => { say(`${t.name}  [key ${t.key}]${t.example ? '  (ready-made example - copy it to change it)' : ''}${t.comment ? `  - ${t.comment}` : ''}`); rtplRuleTable(t.rules); say(`\non: ${(t.servers || []).map((v) => `${v.name} (#${v.id})${v.behind ? ' - behind, apply again' : ''}`).join(', ') || 'no server yet'}`); });
+  }
+  if (sub === 'export') {
+    const t = await rtplFind(pos[0], 'qc rule-template export <key|name> [--out <file>]');
+    const text = JSON.stringify({ name: t.name, comment: t.comment || '', rules: t.rules || [] }, null, 2) + '\n';
+    const out = flagVal(flags, 'out');
+    if (!out) return process.stdout.write(text);
+    fs.writeFileSync(out, text);
+    return say(`${(t.rules || []).length} rule${(t.rules || []).length === 1 ? '' : 's'} saved to ${out}.`);
+  }
+  if (sub === 'create' || sub === 'new') {
+    const u = `qc rule-template create <name> (--copy <example-key> | --from-vm <vm-id> | --file <rules.json> | ${RTPL_RULE_FLAGS})`;
+    const name = String(need(pos[0], u));
+    const copy = flagVal(flags, 'copy'), fromVm = flagVal(flags, 'from-vm'), file = flagVal(flags, 'file');
+    if ([copy, fromVm, file].filter((v) => v !== undefined).length > 1) fail('choose ONE of --copy, --from-vm or --file');
+    let r;
+    if (fromVm !== undefined) {
+      if (!/^\d+$/.test(fromVm)) fail(`"${fromVm}" is not a VM id - see  qc vm list`);
+      r = await api('POST', `/api/v1/vms/${fromVm}/firewall/templates/save`, { name });
+    } else if (copy !== undefined) r = await api('POST', base, { name, from_example: copy });
+    else {
+      if (!file && !rtplHasRule(flags)) fail(`a template needs at least one rule.\nusage: ${u}`);
+      r = await api('POST', base, { name, comment: flagVal(flags, 'comment'), rules: file ? rtplRulesFromFile(file) : [rtplRule(flags)] });
+    }
+    const t = r.template || {};
+    return emit(r, () => { say(`rule template "${t.name}" created (key ${t.key}, ${(t.rules || []).length} rule${(t.rules || []).length === 1 ? '' : 's'})${r.skipped ? ` - ${r.skipped} rule${r.skipped === 1 ? '' : 's'} on the server could not be kept in a template and ${r.skipped === 1 ? 'was' : 'were'} left out` : ''}.`); say(`add a rule:  qc rule-template add ${t.key} --port 443     put it on a server:  qc vm fw <vm-id> template apply ${t.key}`); });
+  }
+  if (sub === 'add') {
+    const u = `qc rule-template add <key|name> ${RTPL_RULE_FLAGS}`;
+    const t = await rtplFind(pos[0], u);
+    if (t.example) fail(`"${t.name}" is a ready-made example - copy it first:  qc rule-template create "My ${t.name}" --copy ${t.key}`);
+    if (!rtplHasRule(flags)) fail(`say what the rule matches.\nusage: ${u}`);
+    const r = await api('PUT', `${base}/${t.key}`, { rules: [...(t.rules || []), rtplRule(flags)] });
+    return emit(r, () => { say(`rule added to "${r.template.name}".`); rtplRuleTable(r.template.rules); rtplBehindLine(r.template); });
+  }
+  if (sub === 'drop' || sub === 'rm-rule') {
+    const u = 'qc rule-template drop <key|name> <rule-number>';
+    const t = await rtplFind(pos[0], u); const n = String(need(pos[1], u));
+    if (t.example) fail(`"${t.name}" is a ready-made example - copy it first:  qc rule-template create "My ${t.name}" --copy ${t.key}`);
+    if (!/^\d+$/.test(n) || +n < 1 || +n > (t.rules || []).length) fail(`no rule ${n} in "${t.name}" - see  qc rule-template show ${t.key}`);
+    if (t.rules.length === 1) fail(`that is the template's only rule - delete the template instead:  qc rule-template rm ${t.key} --yes`);
+    const r = await api('PUT', `${base}/${t.key}`, { rules: t.rules.filter((_, i) => i !== +n - 1) });
+    return emit(r, () => { say(`rule ${n} removed from "${r.template.name}".`); rtplRuleTable(r.template.rules); rtplBehindLine(r.template); });
+  }
+  if (sub === 'edit' || sub === 'update' || sub === 'rename') {
+    const u = 'qc rule-template edit <key|name> [--name "<new name>"] [--comment "…"] [--file <rules.json>]';
+    const t = await rtplFind(pos[0], u);
+    if (t.example) fail(`"${t.name}" is a ready-made example - copy it first:  qc rule-template create "My ${t.name}" --copy ${t.key}`);
+    const body = {}; const file = flagVal(flags, 'file');
+    const name = flagVal(flags, 'name') ?? (sub === 'rename' ? pos[1] : undefined);
+    if (name !== undefined) body.name = String(name);
+    if (flagVal(flags, 'comment') !== undefined) body.comment = flagVal(flags, 'comment');
+    if (file) body.rules = rtplRulesFromFile(file);      // REPLACES the template's whole rule list
+    if (!Object.keys(body).length) fail(`nothing to change.\nusage: ${u}`);
+    const r = await api('PUT', `${base}/${t.key}`, body);
+    return emit(r, () => { say(`rule template "${r.template.name}" saved (${(r.template.rules || []).length} rules).`); if (file) rtplBehindLine(r.template); });
+  }
+  if (sub === 'rm' || sub === 'delete') {
+    const t = await rtplFind(pos[0], 'qc rule-template rm <key|name> --yes');
+    if (t.example) fail(`"${t.name}" is a ready-made example and cannot be deleted.`);
+    if (!flags.yes) fail(`re-run with --yes to delete the rule template "${t.name}" (refused while it is still on a server)`);
+    const r = await api('DELETE', `${base}/${t.key}`);
+    return emit(r, () => say(`rule template "${t.name}" deleted.`));
+  }
+  fail(`unknown: rule-template ${sub} — try list, show, create, add, drop, edit, export, rm`);
 }
 
 async function pollJob(id) {
@@ -1876,7 +2059,7 @@ function need(v, usage) { if (v == null || v === '') fail(`usage: ${usage}`); re
 // --- shell tab completion ---------------------------------------------------
 // `qc completion bash|zsh` prints a snippet that delegates back to
 // `qc __complete <cword> <words…>`, so completion always tracks the command tree.
-const COMPLETE_TOP = ['config', 'whoami', 'templates', 'tiers', 'ips', 'rdns', 'vm', 'net', 'ipset', 'snap', 'backup', 'preset', 'dedi', 'fw', 'lb', 'box', 'ssl', 'app', 'shop', 'db', 'relay', 'web', 'dns', 'job', 'reseller', 'update', 'completion', 'help', 'version'];
+const COMPLETE_TOP = ['config', 'whoami', 'templates', 'tiers', 'ips', 'rdns', 'vm', 'net', 'ipset', 'rule-template', 'snap', 'backup', 'preset', 'dedi', 'fw', 'lb', 'box', 'ssl', 'app', 'shop', 'db', 'relay', 'web', 'dns', 'job', 'reseller', 'update', 'completion', 'help', 'version'];
 const COMPLETE_SUB = {
   vm: ['list', 'show', 'create', 'start', 'stop', 'shutdown', 'reboot', 'rename', 'resize', 'delete', 'wait', 'ssh', 'console', 'fw'],
   net: ['list', 'create', 'free-ips', 'attach', 'detach', 'rm'],
@@ -1908,14 +2091,17 @@ function cmdComplete(raw) {
   if (cword <= 1) c = COMPLETE_TOP;
   else if (cword === 2 && COMPLETE_SUB[cmd]) c = COMPLETE_SUB[cmd];
   else if (cmd === 'config' && sub === 'set' && cword === 3) c = ['url', 'token'];
-  else if (cmd === 'vm' && sub === 'fw' && cword === 4) c = ['show', 'add', 'edit', 'rm', 'enable', 'disable', 'move', 'options', 'log', 'sets', 'export', 'import'];
+  else if (cmd === 'vm' && sub === 'fw' && cword === 4) c = ['show', 'add', 'edit', 'rm', 'enable', 'disable', 'move', 'options', 'log', 'sets', 'template', 'export', 'import'];
   else if (cmd === 'vm' && sub === 'fw' && words[4] === 'sets' && cword === 5) c = ['list', 'create', 'show', 'add', 'remove', 'rm'];
   else if (cmd === 'vm' && sub === 'fw' && cur.startsWith('-')) c = ['--port', '--proto', '--macro', '--from', '--to', '--sport', '--outbound', '--block', '--reject', '--log', '--comment', '--disabled', '--any', '--policy-in', '--policy-out', '--log-in', '--log-out', '--dhcp', '--ndp', '--radv', '--limit', '--out', '--file', '--rules-only', '--oldest', '--yes'];
+  else if (cmd === 'vm' && sub === 'fw' && words[4] === 'template' && cword === 5) c = ['list', 'apply', 'remove', 'save'];
+  else if (cmd === 'rule-template' && cword === 2) c = ['list', 'show', 'create', 'add', 'drop', 'edit', 'export', 'rm'];
+  else if (cmd === 'rule-template' && cur.startsWith('-')) c = ['--copy', '--from-vm', '--file', '--macro', '--port', '--proto', '--from', '--to', '--sport', '--outbound', '--block', '--reject', '--note', '--disabled', '--name', '--comment', '--out', '--yes'];
   else if (cmd === 'ipset' && cword === 2) c = ['list', 'create', 'show', 'add', 'import', 'remove', 'rm'];
   else if (cmd === 'ipset' && cur.startsWith('-')) c = ['--comment', '--file', '--yes'];
   else if (cmd === 'reseller' && sub === 'customers' && cword === 3) c = ['list', 'create', 'show', 'suspend', 'resume', 'delete', 'sso'];
   else if (cmd === 'completion' && cword === 2) c = ['bash', 'zsh'];
-  else if (cmd === 'vm' && sub === 'create' && cur.startsWith('-')) c = ['--name', '--vcpu', '--ram', '--disk', '--os', '--ssh-key', '--user', '--password', '--user-data', '--user-data-file', '--preset', '--priv-net', '--priv-ip', '--tier', '--storage', '--no-ip', '--wait'];
+  else if (cmd === 'vm' && sub === 'create' && cur.startsWith('-')) c = ['--name', '--vcpu', '--ram', '--disk', '--os', '--ssh-key', '--user', '--password', '--user-data', '--user-data-file', '--preset', '--priv-net', '--priv-ip', '--tier', '--storage', '--no-ip', '--open-access', '--access-from', '--rule-template', '--wait'];
   else if (cmd === 'net' && sub === 'create' && cur.startsWith('-')) c = ['--cidr', '--gateway'];
   else if (cmd === 'net' && sub === 'attach' && cur.startsWith('-')) c = ['--ip'];
   else if (cmd === 'net' && sub === 'rm' && cur.startsWith('-')) c = ['--yes'];
@@ -2008,6 +2194,21 @@ Usage: qc <command> [args] [--json]
   ipset import <name> --file <path> add many at once (one per line, optional ",label")
   ipset rm <name> --yes             delete (refused while a rule still uses it)
                                     use one in any server's rule as  --from +ws-<name>
+
+  rule-template list                firewall rule templates: a named list of rules you keep once and put on any server (+ our examples)
+  rule-template show <key|name>     its rules + the servers it is on
+  rule-template create <name> --copy <example-key>        an editable copy of an example (ex-web, ex-mail, ex-cpanel, ex-ping)
+  rule-template create <name> [--macro <name>] [--port <p>] [--proto tcp|udp|icmp] [--from <ip|range|set:name>] [--note "…"]
+                                    a new template with its first rule (also: --to, --sport, --outbound, --block|--reject, --disabled)
+  rule-template create <name> --from-vm <vm-id> | --file <rules.json>
+  rule-template add <key|name> [same rule flags]          add a rule    ·    drop <key|name> <rule-number>   remove one
+  rule-template edit <key|name> [--name "…"] [--comment "…"] [--file <rules.json>]   --file REPLACES its rules
+  rule-template export <key|name> [--out <file>]
+  rule-template rm <key|name> --yes delete (refused while it is still on a server)
+                                    editing a template changes NO server until you apply it there:
+  vm fw <vm-id>[,<vm-id>…] template apply <key|name>      put it on / bring up to date (your own rules are never touched)
+  vm fw <vm-id> template [list | remove <key|name> --yes | save "<new name>"]
+  vm create … --rule-template <key|name>                  put it on a new server at first boot
 
   net list                          list your private networks
   net create <label> --cidr <CIDR> [--gateway <ip>]
@@ -2187,6 +2388,7 @@ const cmd = (pos.shift() || 'help').toLowerCase();
     case 'vm': return cmdVm(pos, flags);
     case 'net': return cmdNet(pos, flags);
     case 'ipset': case 'ipsets': return cmdIpset(pos, flags);
+    case 'rule-template': case 'rule-templates': case 'ruletemplate': case 'rtpl': return cmdRuleTemplate(pos, flags);
     case 'snap': case 'snapshot': return cmdSnap(pos, flags);
     case 'backup': return cmdBackup(pos, flags);
     case 'preset': case 'presets': return cmdPreset(pos, flags);
