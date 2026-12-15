@@ -63,6 +63,7 @@ qc rdns set 203.0.113.10 mail.example.com
 qc rdns clear 203.0.113.10      # back to the pool default
 qc vm start|stop|shutdown|reboot 101
 qc vm rename 101 web-prod
+qc vm notes 101 "Runs cPanel - used by our hosting customers"   # notes for your team and your AI assistant (no text = show, --clear = empty)
 qc vm resize 101 --vcpu 4 --ram 8
 qc vm wait 101                  # block until the VM is running (or --status stopped)
 qc vm ssh 101 --user ubuntu     # SSH straight in using the VM's IP

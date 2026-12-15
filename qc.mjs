@@ -18,7 +18,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
-const VERSION = '1.15.0';   // 1.15.0: firewall rule templates (qc rule-template …, qc vm fw <vm-id> template apply|remove|save, qc vm create --rule-template); 1.14.0: qc vm create --open-access (open SSH, or RDP on Windows) and --access-from <ip|range|set:name> (open it from there only); 1.13.2: qc vm fw … add/edit --macro <name> (DNS, HTTPS, SMTP, Ping… - the panel's Macro box); 1.13.1: qc vm fw log shows the NEWEST lines; 1.13.0: qc vm fw export / import + workspace IP sets (qc ipset …); 1.12.0: a VM's own firewall (qc vm fw <vm-id> …: rules, options, log, IP sets); 1.11.0: App Hosting (qc app …) + Magento staging/push (qc shop …); 1.10.0: SSL certificates (qc ssl …); 1.9.0: qc ips (every address across every product); 1.8.2: qc rdns list shows the colo/BYO blocks you own; 1.8.1: qc tiers + vm create --tier/--storage + qc rdns + qc vm console; 1.8.0: websites + the AI builder (qc web …); 1.7.0: SMTP relay; 1.6.0: managed databases; 1.5.0: storage boxes; 1.4.0: load balancers; 1.3.x: Cloud Firewall + qc update; 1.2.0: dedicated + DNS
+const VERSION = '1.16.0';   // 1.16.0: server notes (qc vm notes <id> ["text" | --file <path> | --clear]; qc vm show prints them); 1.15.0: firewall rule templates (qc rule-template …, qc vm fw <vm-id> template apply|remove|save, qc vm create --rule-template); 1.14.0: qc vm create --open-access (open SSH, or RDP on Windows) and --access-from <ip|range|set:name> (open it from there only); 1.13.2: qc vm fw … add/edit --macro <name> (DNS, HTTPS, SMTP, Ping… - the panel's Macro box); 1.13.1: qc vm fw log shows the NEWEST lines; 1.13.0: qc vm fw export / import + workspace IP sets (qc ipset …); 1.12.0: a VM's own firewall (qc vm fw <vm-id> …: rules, options, log, IP sets); 1.11.0: App Hosting (qc app …) + Magento staging/push (qc shop …); 1.10.0: SSL certificates (qc ssl …); 1.9.0: qc ips (every address across every product); 1.8.2: qc rdns list shows the colo/BYO blocks you own; 1.8.1: qc tiers + vm create --tier/--storage + qc rdns + qc vm console; 1.8.0: websites + the AI builder (qc web …); 1.7.0: SMTP relay; 1.6.0: managed databases; 1.5.0: storage boxes; 1.4.0: load balancers; 1.3.x: Cloud Firewall + qc update; 1.2.0: dedicated + DNS
 const DEFAULT_URL = 'https://cloud.quickhost.uk';   // (the panel pre-fills this on download)
 const CFG_DIR = path.join(os.homedir(), '.config', 'quickcloud');
 const CFG_FILE = path.join(CFG_DIR, 'config.json');
@@ -238,7 +238,7 @@ async function cmdVm(pos, flags) {
   if (sub === 'get' || sub === 'show') {
     const id = need(pos[0], 'qc vm show <id>');
     const r = await api('GET', `/api/v1/vms/${id}`); const v = r.vm || {};
-    return emit(r, () => { say(`#${v.id}  ${v.name}  [${v.status}]`); say(`spec  : ${v.vcpu} vCPU · ${gb(v.ram_mb)} RAM · ${v.disk_gb}G disk`); if (v.tier) say(`tier  : ${v.tier.label} (${v.tier.slug})${v.tier.ha ? ' - high availability' : ''}`); say(`ipv4  : ${v.ipv4 || '—'}`); if (v.ipv6) say(`ipv6  : ${v.ipv6}`); for (const p of v.priv_ips || []) say(`priv  : ${p.address}  (${p.network})`); });
+    return emit(r, () => { say(`#${v.id}  ${v.name}  [${v.status}]`); say(`spec  : ${v.vcpu} vCPU · ${gb(v.ram_mb)} RAM · ${v.disk_gb}G disk`); if (v.tier) say(`tier  : ${v.tier.label} (${v.tier.slug})${v.tier.ha ? ' - high availability' : ''}`); say(`ipv4  : ${v.ipv4 || '—'}`); if (v.ipv6) say(`ipv6  : ${v.ipv6}`); for (const p of v.priv_ips || []) say(`priv  : ${p.address}  (${p.network})`); if (v.notes) say(`notes : ${String(v.notes).split('\n').join('\n        ')}`); });
   }
   if (powers[sub]) {
     const id = need(pos[0], `qc vm ${sub} <id>`);
@@ -322,6 +322,20 @@ async function cmdVm(pos, flags) {
     const id = need(pos[0], 'qc vm rename <id> <name>'); const name = need(pos[1], 'qc vm rename <id> <name>');
     const r = await api('PATCH', `/api/v1/vms/${id}`, { name });
     return emit(r, () => say(`renamed (job ${r.job?.id || '—'}).`));
+  }
+  // Your own notes about a server (what it runs, who uses it) - also handed to an AI assistant
+  // connected to the account. No text = show them; "text" / --file replaces them; --clear empties.
+  if (sub === 'notes' || sub === 'note') {
+    const u = 'qc vm notes <id> ["text" | --file <path> | --clear]';
+    const id = need(pos[0], u);
+    const file = flagVal(flags, 'file');
+    let text = flags.clear ? '' : file ? fs.readFileSync(file, "utf8") : (pos.length > 1 ? pos.slice(1).join(' ') : undefined);
+    if (text === undefined) {
+      const r = await api('GET', `/api/v1/vms/${id}`); const v = r.vm || {};
+      return emit({ id: v.id, notes: v.notes || '' }, () => say(v.notes ? v.notes : `no notes on VM ${id}.  Add some:  qc vm notes ${id} "what this server runs"`));
+    }
+    const r = await api('PUT', `/api/v1/vms/${id}/notes`, { notes: text });
+    return emit(r, () => say(r.notes ? `notes saved (${r.notes.length} characters).` : 'notes cleared.'));
   }
   if (sub === 'resize') {
     const id = need(pos[0], 'qc vm resize <id> [--vcpu n] [--ram GB] [--disk GB]');
@@ -2061,7 +2075,7 @@ function need(v, usage) { if (v == null || v === '') fail(`usage: ${usage}`); re
 // `qc __complete <cword> <words…>`, so completion always tracks the command tree.
 const COMPLETE_TOP = ['config', 'whoami', 'templates', 'tiers', 'ips', 'rdns', 'vm', 'net', 'ipset', 'rule-template', 'snap', 'backup', 'preset', 'dedi', 'fw', 'lb', 'box', 'ssl', 'app', 'shop', 'db', 'relay', 'web', 'dns', 'job', 'reseller', 'update', 'completion', 'help', 'version'];
 const COMPLETE_SUB = {
-  vm: ['list', 'show', 'create', 'start', 'stop', 'shutdown', 'reboot', 'rename', 'resize', 'delete', 'wait', 'ssh', 'console', 'fw'],
+  vm: ['list', 'show', 'create', 'start', 'stop', 'shutdown', 'reboot', 'rename', 'notes', 'resize', 'delete', 'wait', 'ssh', 'console', 'fw'],
   net: ['list', 'create', 'free-ips', 'attach', 'detach', 'rm'],
   snap: ['list', 'create', 'rollback', 'rm'],
   backup: ['list', 'create', 'restore', 'rm'],
@@ -2163,6 +2177,7 @@ Usage: qc <command> [args] [--json]
                                     --preset: a saved cloud-init preset (qc preset list)
   vm start|stop|shutdown|reboot <id>
   vm rename <id> <name>
+  vm notes <id> ["text" | --file <path> | --clear]   your notes about a server (no text = show them)
   vm resize <id> [--vcpu n] [--ram GB] [--disk GB]
   vm wait <id> [--status running|stopped]   block until VM reaches a state
   vm ssh <id> [--user u] [-- ssh args…]     open an SSH session to the VM
